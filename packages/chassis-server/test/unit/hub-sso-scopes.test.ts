@@ -35,6 +35,16 @@ describe('HubSsoService.scopes', () => {
     expect(service.providerConfig().scopes).toEqual([...HUB_SSO_SCOPES, HUB_SSO_CONNECT_SCOPE]);
   });
 
+  it('the tool’s own hub scopes (PRDCT-6096) come after the fixed list and sso:connect, in order', () => {
+    const declared = new HubSsoService({ ...base, extraScopes: [HUB_SSO_CONNECT_SCOPE, 'probes:manage'] });
+    const expected = [...HUB_SSO_SCOPES, HUB_SSO_CONNECT_SCOPE, 'probes:manage'];
+    expect(declared.scopes()).toEqual(expected);
+    expect(declared.providerConfig().scopes).toEqual(expected);
+    const none = new HubSsoService({ ...base, extraScopes: [] });
+    expect(none.scopes()).toEqual([...HUB_SSO_SCOPES]);
+    expect(none.providerConfig().scopes).toEqual([...HUB_SSO_SCOPES]);
+  });
+
   it('the constant itself never carries the connect scope', () => {
     expect([...HUB_SSO_SCOPES]).not.toContain('sso:connect');
     expect(HUB_SSO_CONNECT_SCOPE).toBe('sso:connect');

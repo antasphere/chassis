@@ -26,6 +26,7 @@ import type { HubFederationDials } from './identity/hub-reconcile.js';
 import type { DemoSessionRefusedApiRoute } from './identity/demo-pass-rules.js';
 import type { HubSsoService } from './identity/hub-sso.js';
 import type { HubOrgCreator } from './identity/hub-user-client.js';
+import type { ToolHub } from './identity/hub-request.js';
 import type { JobDeclaration, Jobs } from './jobs/pgboss.js';
 import type { Timers } from './jobs/timers.js';
 import type { Logger } from './logger.js';
@@ -107,6 +108,15 @@ export interface ServiceCore<TEnvShape extends z.ZodRawShape, TEvents, TToolOver
    * instance answers `not_on_hub`, a call outside a request `no_person`.
    */
   siblings: ToolSiblings;
+  /**
+   * The hub call (PRDCT-6096): one request on the hub's `/api/v1` AS A PERSON
+   * the service names by user id, with that person's own grant on this tool
+   * (the scopes of the sign-in: the fixed list and the `hubScopes` slot).
+   * Whatever the hub answers comes back as an answer, status and body; every
+   * refusal is a value, never thrown: `not_on_hub` on a local instance,
+   * `no_grant`, `dead`, `transient`.
+   */
+  hub: ToolHub;
   /** The tool's own test seams (`BootOverrides.tool`); undefined in production. */
   overrides: TToolOverrides | undefined;
 }
@@ -410,6 +420,22 @@ export interface ToolDefinition<
    * `sso:connect`, as a sibling connection source does. Absent: no sibling.
    */
   siblings?: readonly SiblingDeclaration[];
+  /**
+   * The hub scopes slot (PRDCT-6096): the scopes the sign-in asks the hub for
+   * BESIDE the fixed list (`HUB_SSO_SCOPES`), so that the person's grant on
+   * this tool carries them and `core.hub.request` may use them. Checked at
+   * boot (`buildHubScopes`): a name of the fixed list, or `sso:connect`
+   * (which only the `siblings` slot earns), stops the boot like a malformed one. Absent or
+   * empty: the sign-in asks exactly what it asks without the slot.
+   *
+   * DEPLOY ORDER, THE HUB FIRST: the hub refuses a sign-in that asks a scope
+   * it does not list for this tool's client (`invalid_scope`), for every
+   * person. The hub lists the scope for the client before a build that
+   * declares it can reach that hub. A grant minted before the declaration
+   * lacks the scope (the hub answers 403 `insufficient_scope`); one browser
+   * sign-in mints a grant that has it.
+   */
+  hubScopes?: readonly string[];
 }
 
 /**
@@ -483,6 +509,8 @@ export interface BootOverrides<TToolOverrides = never> {
   fleetOriginsDials?: Partial<FleetOriginsDials> | undefined;
   /** The sibling connect's transport to the hub and the sibling (connections/sibling.ts), for a suite that stands in for either. */
   siblingFetch?: typeof fetch | undefined;
+  /** The transport of the hub call (`core.hub.request`, identity/hub-request.ts) to the hub's `/api/v1`, for a suite that stands in for the hub's answers. */
+  hubRequestFetch?: typeof fetch | undefined;
 }
 
 export interface BootResult<
@@ -514,6 +542,8 @@ export interface BootResult<
   connections: ConnectionService<TDomain>;
   /** The sibling call (PRDCT-4393): what the services got as `core.siblings`, for a suite to read the declaration and call outside a request. */
   siblings: ToolSiblings;
+  /** The hub call (PRDCT-6096): what the services got as `core.hub`, for a suite to read the declared scopes and send a request as a person. */
+  hub: ToolHub;
 }
 
 /**

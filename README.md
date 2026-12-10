@@ -64,3 +64,6 @@ is a dependency", says how a tool installs, upgrades and contributes. In short:
 
 - [Connections and siblings](docs/connections-and-siblings.md): receiving a sibling tool's events,
   and acting on a sibling tool as the person (`core.siblings.call`).
+- [Hub scopes and hub calls](docs/hub-scopes-and-calls.md): asking the hub for one more scope at
+  sign-in (`hubScopes`), and calling the hub's API as a person (`core.hub.request`), with the
+  deploy-order rule.

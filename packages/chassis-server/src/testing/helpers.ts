@@ -53,6 +53,12 @@ export interface BootResultLike {
   connections?: { catalog: { sources: Map<string, { sibling?: unknown }> } };
   /** The siblings slot (PRDCT-4393): the slugs the booted tool may call as the person; they ask for the connect scope too. */
   siblings?: { declared: readonly string[] };
+  /**
+   * The hub scopes slot (PRDCT-6096): the scopes the booted tool asks the hub
+   * for beside the fixed list; the shipped sign-in suite adds them to what it
+   * expects of the authorize request.
+   */
+  hub?: { scopes: readonly string[] };
 }
 
 /** A tool's boot function, as `createPlatform(tool).boot` hands it out. */
@@ -132,6 +138,13 @@ export interface ChassisTestHost<TResult extends BootResultLike, TOverrides> {
    * and the tool proves its own calls in its own suite.
    */
   siblings?: boolean;
+  /**
+   * The host's tool is the chassis's minimal test tool, whose domain carries
+   * `hub` (`core.hub`, PRDCT-6096), the hub call the suite drives as a
+   * person. A real tool leaves it unset: the hub call suite skips under its
+   * host, and the tool proves its own calls in its own suite.
+   */
+  hub?: boolean;
 }
 
 /** Postgres `admin_shutdown`: what a backend answers a still-connected client when the server stops. */

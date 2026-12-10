@@ -49,8 +49,8 @@ const filledTool: MinimalTool = {
   api: {
     ...minimalTool.api,
     exportEntries: (domain) => {
-      // Bound once, with the tool's domain (the minimal tool's holds the sibling call alone).
-      expect(Object.keys(domain)).toEqual(['siblings']);
+      // Bound once, with the tool's domain (the minimal tool's holds the sibling call and the hub call).
+      expect(Object.keys(domain)).toEqual(['siblings', 'hub']);
       return (db, workspaceId) => {
         seen.push({ workspaceId });
         return contribution(db, workspaceId);

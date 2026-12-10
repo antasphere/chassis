@@ -77,6 +77,14 @@ export type {
 } from './webhooks/index.js';
 export type { ToolConnections } from './tool-definition.js';
 export type {
+  HubAnswer,
+  HubMethod,
+  HubRequest,
+  HubRequestOutcome,
+  HubRequestRefusal,
+  ToolHub
+} from './identity/hub-request.js';
+export type {
   ConnectionCatalogDeclaration,
   ConnectionDeliveryContext,
   ConnectionDeliveryResult,
