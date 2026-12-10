@@ -57,6 +57,20 @@ export {
   classifyHubOrgCreateAnswer,
   hubApiResource
 } from './hub-user-client.js';
+export {
+  DEFAULT_HUB_REQUEST_TIMEOUT_MS,
+  HUB_METHODS,
+  MAX_HUB_REQUEST_TIMEOUT_MS,
+  HubRequests,
+  buildHubScopes,
+  type HubAnswer,
+  type HubMethod,
+  type HubRequest,
+  type HubRequestOutcome,
+  type HubRequestRefusal,
+  type HubRequestsDeps,
+  type ToolHub
+} from './hub-request.js';
 export { OauthJwtVerifier } from './oauth-jwt.js';
 export { type OnWorkspaceMiss, resolveMembership } from './resolve-membership.js';
 export { preflightSigningKey, retireSigningKey, runSigningKeyCli } from './signing-key.js';

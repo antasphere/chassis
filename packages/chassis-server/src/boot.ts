@@ -25,6 +25,7 @@ import { HUB_SSO_CONNECT_SCOPE, HubSsoService } from './identity/index.js';
 import { HubGrantService } from './identity/index.js';
 import { HubLogoutService } from './identity/index.js';
 import { hubApiResource, HubUserClient } from './identity/index.js';
+import { buildHubScopes, HubRequests } from './identity/index.js';
 import { DEFAULT_FEDERATION_DIALS, HubOrgReconciler, type HubFederationDials } from './identity/index.js';
 import { OauthJwtVerifier } from './identity/index.js';
 import { preflightSigningKey } from './identity/index.js';
@@ -372,6 +373,10 @@ export async function bootPlatform<
   // The siblings slot (PRDCT-4393) asks for the same scope: the call buys the same connect token.
   const siblingDeclarations = buildSiblingDeclarations(tool.siblings);
   const declaresSibling = asksConnectScope(siblingDeclarations, tool.connections?.sources ?? []);
+  // The hub scopes slot (PRDCT-6096): what the tool itself asks beside the
+  // fixed list, checked here so a wrong declaration stops the boot. A tool
+  // that declares none adds nothing to the authorize request.
+  const hubScopes = buildHubScopes(tool.hubScopes);
   const hubSso = hub
     ? new HubSsoService({
         db: db.db,
@@ -385,7 +390,7 @@ export async function bootPlatform<
         resourceUrl: mcpResourceUrl(env.PUBLIC_BASE_URL),
         tokenResource: hubTokenResource,
         publicBaseUrl: env.PUBLIC_BASE_URL,
-        extraScopes: declaresSibling ? [HUB_SSO_CONNECT_SCOPE] : []
+        extraScopes: [...(declaresSibling ? [HUB_SSO_CONNECT_SCOPE] : []), ...hubScopes]
       })
     : undefined;
 
@@ -760,6 +765,18 @@ export async function bootPlatform<
     },
     logger
   });
+  // The hub call (PRDCT-6096): the tool's services reach the hub's /api/v1
+  // as a person through the ONE grant service above, never a second one; an
+  // oss boot answers `not_on_hub`.
+  const hubRequests = new HubRequests({
+    scopes: hubScopes,
+    hub: hub && hubGrant ? { grant: hubGrant, issuerUrl: hub.issuerUrl } : null,
+    logger,
+    // One deliberate act, awaited once: the token-endpoint budget, as the
+    // organization creation rides it.
+    timeoutMs: hubDials.tokenTimeoutMs,
+    fetchImpl: overrides.hubRequestFetch
+  });
   const connections = new ConnectionService<TDomain>({
     db: db.db,
     logger,
@@ -939,6 +956,7 @@ export async function bootPlatform<
         connections.recordCheck(workspaceId, source, ok, detail)
     },
     siblings,
+    hub: hubRequests,
     overrides: overrides.tool
   };
   const domain = tool.services(serviceCore);
@@ -1125,6 +1143,7 @@ export async function bootPlatform<
     fleetOrigins,
     connections,
     siblings,
+    hub: hubRequests,
     docsSource,
     tool: domain
   };
