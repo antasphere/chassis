@@ -25,9 +25,9 @@ export const tool: ToolDefinition<Env, Domain> = {
 ```
 
 Each entry is a scope name as the hub spells it. A list that is not a list, a name with a space, a
-name declared twice, or a name every sign-in asks already (the fixed list above, `sso:connect`) stops
-the boot, naming the slot: declare only what your tool adds. A tool that declares nothing asks the hub
-exactly what it asked before the slot existed.
+name declared twice, or a name of the fixed list above stops the boot, naming the slot: declare only
+what your tool adds. So does `sso:connect`: the `siblings` slot is the one way a tool earns it. A tool
+that declares nothing asks the hub exactly what it asked before the slot existed.
 
 ### Deploy order: the hub first
 
