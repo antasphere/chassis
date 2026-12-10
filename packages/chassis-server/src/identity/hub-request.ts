@@ -81,10 +81,11 @@ export interface HubAnswer {
  *  - `transient`: nothing definitive. `mayHaveLanded` says which side of the
  *    send it failed on: false when the hub's API did nothing (no token could
  *    be obtained, or the hub refused the token and the refresh did not
- *    answer); true when the request left and no answer came back (a network
- *    failure, the timeout, an answer cut mid-body), in which case a request
- *    that changes something may have landed all the same. The chassis never
- *    sends it again by itself.
+ *    answer); true when the send was attempted and no whole answer came back
+ *    (a network failure, the timeout, an answer cut mid-body): the chassis
+ *    cannot tell a request that never left from one the hub carried out, so
+ *    a request that changes something may have landed all the same. The
+ *    chassis never sends it again by itself.
  */
 export type HubRequestRefusal =
   | { kind: 'not_on_hub' }

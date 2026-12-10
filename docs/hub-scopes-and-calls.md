@@ -108,8 +108,9 @@ Nothing is thrown for a refusal. `request` answers one of five values:
 
 - `false`: the hub's API did nothing. No token could be obtained, or the hub refused the token and
   renewing it got no answer. Sending again is safe.
-- `true`: the request left and no whole answer came back (the network, the timeout, an answer cut
-  mid-body). A request that changes something **may have landed**. Send it again only when the route
+- `true`: the send was attempted and no whole answer came back (the network, the timeout, an answer
+  cut mid-body). The chassis cannot tell a request that never left from one the hub carried out, so a
+  request that changes something **may have landed**. Send it again only when the route
   is idempotent at the hub (a creation that answers the existing resource when it exists is), or
   read the state first.
 
