@@ -4,7 +4,7 @@ A tool on a hub holds, for each person who signed in, that person's own **grant*
 let the tool do at the hub in their name. Out of the box the grant carries a fixed list of scopes
 (`openid profile email offline_access account:read orgs:create`, plus `sso:connect` when the tool
 declares a sibling), and the chassis uses it for its own reads and for one write, creating an
-organization. Since 2.1 a tool can do two more things with it:
+organization. A tool can do two more things with it (in the release that follows 2.0.0):
 
 | You want to                                     | Declare                                  | Then                                                     |
 | ----------------------------------------------- | ---------------------------------------- | -------------------------------------------------------- |
@@ -24,8 +24,9 @@ export const tool: ToolDefinition<Env, Domain> = {
 };
 ```
 
-Each entry is a scope name as the hub spells it. A list that is not a list, a name with a space, or
-a name declared twice stops the boot, naming the slot. A tool that declares nothing asks the hub
+Each entry is a scope name as the hub spells it. A list that is not a list, a name with a space, a
+name declared twice, or a name every sign-in asks already (the fixed list above, `sso:connect`) stops
+the boot, naming the slot: declare only what your tool adds. A tool that declares nothing asks the hub
 exactly what it asked before the slot existed.
 
 ### Deploy order: the hub first
@@ -68,20 +69,25 @@ services: (core) => ({
     });
     if (outcome.kind !== 'answer') return outcome; // not_on_hub, no_grant, dead, transient
     if (outcome.status === 200 || outcome.status === 201) return { kind: 'created', account: outcome.body };
-    if (outcome.status === 403) return { kind: 'sign_in_again' };
+    // A 403 has two meanings: the grant lacks the scope (a browser sign-in heals it), or the hub
+    // refuses this person the act (signing in again would change nothing).
+    if (outcome.status === 403) {
+      const code = (outcome.body as { error?: { code?: string } } | null)?.error?.code;
+      return { kind: code === 'insufficient_scope' ? 'sign_in_again' : 'not_allowed' };
+    }
     return { kind: 'refused', status: outcome.status };
   }
 });
 ```
 
-| Field       | What it is                                                                                                                                           |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `userId`    | The person, by your tool's own user id (a principal's `userId`). You name the person, so a job or a resumed step can act for the person who asked.   |
-| `method`    | `GET`, `POST`, `PUT`, `PATCH` or `DELETE`.                                                                                                           |
-| `path`      | Relative to the hub's `/api/v1`: `/teams`, `/teams?limit=50`. It cannot leave it.                                                                    |
-| `body`      | Sent as JSON. Not on a `GET`.                                                                                                                        |
-| `hubOrgId`  | The hub organization the request runs in, sent as `X-Workspace-Id`: the `centralAccountId` of one of your workspaces. Absent, the hub picks its own. |
-| `timeoutMs` | This request's own budget, 60 seconds at most. Absent, five seconds.                                                                                 |
+| Field       | What it is                                                                                                                                                      |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `userId`    | The person, by your tool's own user id (a principal's `userId`). You name the person, so a job or a resumed step can act for the person who asked.              |
+| `method`    | `GET`, `POST`, `PUT`, `PATCH` or `DELETE`.                                                                                                                      |
+| `path`      | Relative to the hub's `/api/v1`: `/teams`, `/teams?limit=50`. It cannot leave it.                                                                               |
+| `body`      | Sent as JSON. Not on a `GET`.                                                                                                                                   |
+| `hubOrgId`  | The hub organization the request runs in, sent as `X-Workspace-Id`: the `centralAccountId` of one of your workspaces. Absent, the hub picks its own.            |
+| `timeoutMs` | The budget of one send, 60 seconds at most. Absent, five seconds. Reading the person's token, and the renewal and second send a 401 earns, each have their own. |
 
 A wrong call is a bug of yours and is **thrown**, as a `TypeError`, before anything is asked: an
 empty user id, another method, a path that is not under `/api/v1` (an absolute URL, `//host`, a `..`
@@ -162,7 +168,7 @@ suite carries a declared scope only if the declaration reached the authorize req
 
 ## The one-day key of a machine
 
-`POST /sso/cli-connect` takes `expiresInSeconds`, from 60 to 86400 since 2.1 (3600 before): a
+`POST /sso/cli-connect` takes `expiresInSeconds`, from 60 to 86400 (3600 up to 2.0.0): a
 command line signed in as a service account asks for a key that lasts one day and signs in again by
 itself when it ends. Absent, as a person's command line sends it, the key does not expire. A tool on
 an older chassis refuses a lifetime above an hour with 400 `validation_error`.

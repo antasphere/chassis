@@ -1,5 +1,6 @@
 import type { Logger } from '../logger.js';
 import type { GrantAccess, HubGrantService } from './hub-grant.js';
+import { HUB_SSO_CONNECT_SCOPE, HUB_SSO_SCOPES } from './hub-sso.js';
 
 /**
  * The hub call (PRDCT-6096): a tool's service sends one request to the hub's
@@ -54,7 +55,12 @@ export interface HubRequest {
    * applies its own default for the person.
    */
   hubOrgId?: string | undefined;
-  /** This request's own budget, at most `MAX_HUB_REQUEST_TIMEOUT_MS`; the instance's default otherwise. */
+  /**
+   * The budget of ONE send, at most `MAX_HUB_REQUEST_TIMEOUT_MS`; the
+   * instance's default otherwise. It is not the whole call's: reading the
+   * person's token, and the renewal and the second send a 401 earns, each
+   * run on their own budget.
+   */
   timeoutMs?: number | undefined;
 }
 
@@ -108,7 +114,7 @@ export interface ToolHub {
   request(userId: string, request: HubRequest): Promise<HubRequestOutcome>;
 }
 
-/** A hub request's default budget when boot names none: one deliberate act, awaited once. */
+/** One send's default budget when boot names none: one deliberate act, awaited once. */
 export const DEFAULT_HUB_REQUEST_TIMEOUT_MS = 5_000;
 /** The ceiling of a request's own `timeoutMs`. */
 export const MAX_HUB_REQUEST_TIMEOUT_MS = 60_000;
@@ -116,11 +122,17 @@ export const MAX_HUB_REQUEST_TIMEOUT_MS = 60_000;
 /** An OAuth scope token (RFC 6749 §3.3): printable ASCII without the space, the double quote and the backslash. */
 const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
 
+/** What every sign-in asks already: the fixed list, and the scope the `siblings` slot earns. */
+const ALREADY_ASKED: ReadonlySet<string> = new Set<string>([...HUB_SSO_SCOPES, HUB_SSO_CONNECT_SCOPE]);
+
 /**
- * The `hubScopes` slot checked once at boot: a list of scope tokens, none
- * twice. A wrong declaration stops the boot naming the slot, never a sign-in
- * that fails later. Whether the hub lists a scope for this tool's client is
- * the hub's to say, at the authorize step.
+ * The `hubScopes` slot checked once at boot, on every edition: a list of
+ * scope tokens, none twice, none that the sign-in asks already (the fixed
+ * list, or `sso:connect`, which the `siblings` slot earns). A wrong
+ * declaration stops the boot naming the slot, never a sign-in that fails
+ * later; what comes back is exactly what the tool ADDS to the sign-in.
+ * Whether the hub lists a scope for this tool's client is the hub's to say,
+ * at the authorize step.
  */
 export function buildHubScopes(declared: unknown): readonly string[] {
   if (declared === undefined) return Object.freeze([]);
@@ -132,6 +144,11 @@ export function buildHubScopes(declared: unknown): readonly string[] {
     if (typeof scope !== 'string' || !SCOPE_TOKEN.test(scope)) {
       throw new Error(
         `tool definition: \`hubScopes[${i}]\` must be a scope name (no space, quote or backslash)`
+      );
+    }
+    if (ALREADY_ASKED.has(scope)) {
+      throw new Error(
+        `tool definition: \`hubScopes[${i}]\` names "${scope}", which every sign-in asks already or the \`siblings\` slot earns; declare only what the tool adds`
       );
     }
     if (seen.has(scope)) throw new Error(`tool definition: \`hubScopes\` declares "${scope}" twice`);

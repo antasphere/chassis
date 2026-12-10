@@ -424,8 +424,9 @@ export interface ToolDefinition<
    * The hub scopes slot (PRDCT-6096): the scopes the sign-in asks the hub for
    * BESIDE the fixed list (`HUB_SSO_SCOPES`), so that the person's grant on
    * this tool carries them and `core.hub.request` may use them. Checked at
-   * boot (`buildHubScopes`). Absent or empty: the sign-in asks exactly what
-   * it asks without the slot.
+   * boot (`buildHubScopes`): a name the sign-in asks already (the fixed
+   * list, `sso:connect`) stops the boot like a malformed one. Absent or
+   * empty: the sign-in asks exactly what it asks without the slot.
    *
    * DEPLOY ORDER, THE HUB FIRST: the hub refuses a sign-in that asks a scope
    * it does not list for this tool's client (`invalid_scope`), for every
