@@ -77,6 +77,20 @@ const SEAMED: HubUserFixture = {
   email: 'request-seamed@example.com',
   name: 'Request Seamed'
 };
+/** Whose token the hub call refreshes, and whose next membership read must not refresh again. */
+const SHARED: HubUserFixture = {
+  ...PERSON,
+  sub: 'hub-user-request-shared',
+  email: 'request-shared@example.com',
+  name: 'Request Shared'
+};
+/** Signed in on the instance whose token-endpoint dial is raised. */
+const TIMED: HubUserFixture = {
+  ...PERSON,
+  sub: 'hub-user-request-timed',
+  email: 'request-timed@example.com',
+  name: 'Request Timed'
+};
 
 /** The minimal tool, declaring one scope of its own at the hub. */
 const declaredTool: ToolDefinition<Record<never, never>, ThingsDomain> = {
@@ -148,7 +162,8 @@ describe.skipIf(!host.hub)('the hub call: a tool’s services reach the hub as t
       ['person', PERSON],
       ['legacy', LEGACY],
       ['doomed', DOOMED],
-      ['stranded', STRANDED]
+      ['stranded', STRANDED],
+      ['shared', SHARED]
     ] as const) {
       const signed = await signIn(declared, fixture);
       cookies[name] = signed.cookie;
@@ -175,13 +190,23 @@ describe.skipIf(!host.hub)('the hub call: a tool’s services reach the hub as t
     const { scope } = await sso.ssoInitiate(declared as never);
     expect(scope?.split(' ')).toEqual([...BEFORE_THE_SLOT, SCOPE]);
     expect(declared.hub.scopes).toEqual([SCOPE]);
-    expect(declared.tool.hub).toBe(declared.hub);
+    // Identity, compared as a boolean: a failing `toBe` on two boot objects makes vitest diff them out of memory.
+    expect(declared.tool.hub === declared.hub).toBe(true);
   });
 
-  it('3. a wrong declaration stops the boot, naming the slot', async () => {
+  it('3. a wrong declaration stops the boot, naming the slot, on a hub and on a local instance alike', async () => {
     const wrong = makeCreateTestApp(createPlatform({ ...minimalTool, hubScopes: ['two words'] }).boot);
     await expectBootRefusal(
       wrong(await createDatabase(container, 'request_wrong'), cloudEnv(), dials) as Promise<TestApp>,
+      /hubScopes/
+    );
+    await expectBootRefusal(
+      wrong(await createDatabase(container, 'request_wrong_local')) as Promise<TestApp>,
+      /hubScopes/
+    );
+    const asked = makeCreateTestApp(createPlatform({ ...minimalTool, hubScopes: ['openid'] }).boot);
+    await expectBootRefusal(
+      asked(await createDatabase(container, 'request_wrong_asked'), cloudEnv(), dials) as Promise<TestApp>,
       /hubScopes/
     );
   });
@@ -370,6 +395,54 @@ describe.skipIf(!host.hub)('the hub call: a tool’s services reach the hub as t
       expect(hub.routeRequests.length).toBe(before);
     } finally {
       await seamed.stop();
+    }
+  });
+
+  it('13. the call reads the ONE grant service: a token it refreshed is the token the rest of the tool then uses', async () => {
+    hub.route('GET', '/probes', () => ({ status: 200, body: { probes: [] } }), { scope: SCOPE });
+    hub.expireAccessTokens(SHARED.sub);
+    const refreshes = hub.refreshCount();
+    expect(await declared.hub.request(userIds.shared!, { method: 'GET', path: '/probes' })).toEqual({
+      kind: 'answer',
+      status: 200,
+      body: { probes: [] }
+    });
+    expect(hub.refreshCount() - refreshes).toBe(1);
+    // After the window, /me's membership read finds the refreshed token in
+    // the same service; a second grant service would refresh a second time.
+    await sleep(RECONCILE_TTL_MS + 50);
+    expect((await me(declared, cookies.shared!)).status).toBe(200);
+    expect(hub.refreshCount() - refreshes).toBe(1);
+  });
+
+  it('14. the default budget of a send is the token-endpoint dial', async () => {
+    const hubRequestFetch = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const timed = await createDeclared(await createDatabase(container, 'request_timed'), cloudEnv(), {
+      ...dials,
+      hubDials: { ...dials.hubDials, tokenTimeoutMs: 7000 },
+      hubRequestFetch: hubRequestFetch as unknown as typeof fetch
+    });
+    try {
+      const { userId } = await signIn(timed, TIMED);
+      const refreshes = hub.refreshCount();
+      const spy = vi.spyOn(AbortSignal, 'timeout');
+      try {
+        expect(await timed.hub.request(userId, { method: 'GET', path: '/probes' })).toEqual({
+          kind: 'answer',
+          status: 200,
+          body: { ok: true }
+        });
+        expect(spy).toHaveBeenCalledWith(7000);
+        await timed.hub.request(userId, { method: 'GET', path: '/probes', timeoutMs: 1500 });
+        expect(spy).toHaveBeenCalledWith(1500);
+      } finally {
+        spy.mockRestore();
+      }
+      // No refresh rode either call: the 7000 above is the send's, not the token endpoint's.
+      expect(hub.refreshCount()).toBe(refreshes);
+      expect(hubRequestFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      await timed.stop();
     }
   });
 });

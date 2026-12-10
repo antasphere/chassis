@@ -21,6 +21,7 @@ describe('ssoCliConnectSchema.expiresInSeconds', () => {
   });
 
   it('refuses a fraction of a second', () => {
+    expect(ssoCliConnectSchema.safeParse({ ...connect, expiresInSeconds: 90.5 }).success).toBe(false);
     expect(ssoCliConnectSchema.safeParse({ ...connect, expiresInSeconds: 1.5 }).success).toBe(false);
   });
 

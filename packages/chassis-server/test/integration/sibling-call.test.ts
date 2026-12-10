@@ -363,7 +363,7 @@ describe.skipIf(!host.siblings)('the key a sibling mints for one act expires on 
 
   it('a lifetime outside a minute to a day is refused, and mints nothing', async () => {
     const keys = (await twinKeys()).length;
-    for (const expiresInSeconds of [30, 86401, 1.5]) {
+    for (const expiresInSeconds of [30, 86401, 90.5]) {
       const res = await mint({ expiresInSeconds });
       expect(res.status).toBe(400);
     }

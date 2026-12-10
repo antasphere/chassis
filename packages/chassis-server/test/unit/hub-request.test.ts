@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildHubScopes,
+  DEFAULT_HUB_REQUEST_TIMEOUT_MS,
   HubRequests,
   MAX_HUB_REQUEST_TIMEOUT_MS,
   type HubRequest
 } from '../../src/identity/hub-request.js';
+import { HUB_SSO_CONNECT_SCOPE, HUB_SSO_SCOPES } from '../../src/identity/hub-sso.js';
 import type { GrantAccess } from '../../src/identity/hub-grant.js';
 import type { Logger } from '../../src/logger.js';
 
@@ -115,6 +117,14 @@ describe('buildHubScopes', () => {
     expect(() => buildHubScopes(['back\\slash'])).toThrow(/`hubScopes\[0\]`/);
   });
 
+  it('a scope every sign-in asks already stops the boot, naming its index and the scope', () => {
+    for (const scope of [...HUB_SSO_SCOPES, HUB_SSO_CONNECT_SCOPE]) {
+      expect(() => buildHubScopes(['probes:manage', scope])).toThrow(/`hubScopes\[1\]`/);
+      expect(() => buildHubScopes(['probes:manage', scope])).toThrow(scope);
+    }
+    expect(buildHubScopes(['probes:manage'])).toEqual(['probes:manage']);
+  });
+
   it('a scope declared twice stops the boot, naming it', () => {
     expect(() => buildHubScopes(['probes:manage', 'probes:read', 'probes:manage'])).toThrow(
       /`hubScopes` declares "probes:manage" twice/
@@ -138,6 +148,15 @@ describe('HubRequests.request: what is sent', () => {
     expect(init.body).toBeUndefined();
     expect(init.redirect).toBe('manual');
     expect(init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('a query string is sent as written, never read as path segments', async () => {
+    const { hub, grant, calls, fetchImpl } = harness([json(200, { probes: [] })]);
+    const outcome = await hub.request(USER, { method: 'GET', path: '/probes?a=/../x&b=./y' });
+    expect(outcome).toEqual({ kind: 'answer', status: 200, body: { probes: [] } });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(grant.refresh).toHaveBeenCalledTimes(0);
+    expect(calls[0]!.url).toBe('https://hub.test/api/v1/probes?a=/../x&b=./y');
   });
 
   it('a POST sends its body as JSON, and hubOrgId as X-Workspace-Id, exactly', async () => {
@@ -335,6 +354,10 @@ describe('HubRequests.request: a wrong call is thrown, before any token is read'
     ['a .. segment', USER, { method: 'GET', path: '/probes/../orgs' }],
     ['an encoded .. segment', USER, { method: 'GET', path: '/probes/%2e%2e/orgs' }],
     ['a backslash', USER, { method: 'GET', path: '/probes\\x' }],
+    ['a backslash in the query string', USER, { method: 'GET', path: '/probes?x=a\\b' }],
+    ['a . segment', USER, { method: 'GET', path: '/probes/./orgs' }],
+    ['an encoded slash', USER, { method: 'GET', path: '/probes%2Forgs' }],
+    ['an undecodable segment', USER, { method: 'GET', path: '/probes/%zz' }],
     ['a #', USER, { method: 'GET', path: '/probes#x' }],
     ['a space', USER, { method: 'GET', path: '/probes x' }],
     ['a newline', USER, { method: 'GET', path: '/probes\nx' }],
@@ -359,15 +382,80 @@ describe('HubRequests.request: a wrong call is thrown, before any token is read'
   });
 
   it('a timeout above the ceiling is accepted (capped), not thrown', async () => {
-    const { hub, grant, fetchImpl } = harness([json(200, { ok: true })]);
-    const outcome = await hub.request(USER, {
-      method: 'GET',
-      path: '/probes',
-      timeoutMs: MAX_HUB_REQUEST_TIMEOUT_MS * 10
-    });
-    expect(outcome).toEqual({ kind: 'answer', status: 200, body: { ok: true } });
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(grant.refresh).toHaveBeenCalledTimes(0);
+    const spy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const { hub, grant, fetchImpl } = harness([json(200, { ok: true })]);
+      const outcome = await hub.request(USER, {
+        method: 'GET',
+        path: '/probes',
+        timeoutMs: MAX_HUB_REQUEST_TIMEOUT_MS * 10
+      });
+      expect(outcome).toEqual({ kind: 'answer', status: 200, body: { ok: true } });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(grant.refresh).toHaveBeenCalledTimes(0);
+      expect(spy).toHaveBeenCalledWith(MAX_HUB_REQUEST_TIMEOUT_MS);
+      expect(spy).not.toHaveBeenCalledWith(MAX_HUB_REQUEST_TIMEOUT_MS * 10);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a request’s own timeout is the budget of its send', async () => {
+    const spy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const { hub } = harness([json(200, { ok: true })]);
+      await hub.request(USER, { method: 'GET', path: '/probes', timeoutMs: 1234 });
+      expect(spy).toHaveBeenCalledWith(1234);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('without one, the send rides the instance’s default, and DEFAULT_HUB_REQUEST_TIMEOUT_MS when boot names none', async () => {
+    const spy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const { hub } = harness([json(200, { ok: true })]);
+      await hub.request(USER, { method: 'GET', path: '/probes' });
+      expect(spy).toHaveBeenCalledWith(1000);
+      spy.mockClear();
+      const { fetchImpl } = scriptedFetch(json(200, { ok: true }));
+      const bare = new HubRequests({
+        scopes: [],
+        hub: { grant: stubGrant(), issuerUrl: ISSUER },
+        logger: recordingLogger().logger,
+        fetchImpl: fetchImpl as unknown as typeof fetch
+      });
+      await bare.request(USER, { method: 'GET', path: '/probes' });
+      expect(spy).toHaveBeenCalledWith(DEFAULT_HUB_REQUEST_TIMEOUT_MS);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('timeoutMs is one send’s budget, not the whole call’s', async () => {
+    const spy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const { hub, grant, calls, fetchImpl } = harness([
+        json(401, { error: { code: 'invalid_token' } }),
+        json(200, { ok: true })
+      ]);
+      let budgetsOpenedBeforeTheRefresh = -1;
+      grant.refresh.mockImplementation(async () => {
+        budgetsOpenedBeforeTheRefresh = spy.mock.calls.length;
+        return { kind: 'ok', accessToken: 'at-2' };
+      });
+      const outcome = await hub.request(USER, { method: 'GET', path: '/probes', timeoutMs: 50 });
+      expect(outcome).toEqual({ kind: 'answer', status: 200, body: { ok: true } });
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(grant.refresh).toHaveBeenCalledTimes(1);
+      // One budget per send: the first opened before the refresh, the second
+      // after it, each of the full 50 ms, on a signal of its own.
+      expect(budgetsOpenedBeforeTheRefresh).toBe(1);
+      expect(spy.mock.calls).toEqual([[50], [50]]);
+      expect(calls[1]!.init.signal === calls[0]!.init.signal).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
