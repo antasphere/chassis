@@ -351,9 +351,19 @@ describe.skipIf(!host.siblings)('the key a sibling mints for one act expires on 
     expect(await expiryOf(res)).toBeNull();
   });
 
-  it('a lifetime outside a minute to an hour is refused, and mints nothing', async () => {
+  it('a machine’s one-day key: a connect that asks a day gets a key that ends a day later', async () => {
+    const res = await mint({ expiresInSeconds: 86400 });
+    expect(res.status).toBe(201);
+    const at = await expiryOf(res);
+    expect(at).not.toBeNull();
+    const left = at!.getTime() - Date.now();
+    expect(left).toBeGreaterThan(86_300_000);
+    expect(left).toBeLessThanOrEqual(86_400_000);
+  });
+
+  it('a lifetime outside a minute to a day is refused, and mints nothing', async () => {
     const keys = (await twinKeys()).length;
-    for (const expiresInSeconds of [30, 3601, 1.5]) {
+    for (const expiresInSeconds of [30, 86401, 1.5]) {
       const res = await mint({ expiresInSeconds });
       expect(res.status).toBe(400);
     }

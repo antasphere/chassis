@@ -37,13 +37,17 @@ export const ssoCliConnectSchema = z.object({
    */
   hubRefreshToken: z.string().min(20).max(512).optional(),
   /**
-   * A key for one act of a sibling tool (PRDCT-4393): it expires on its own
-   * this many seconds after the mint, whatever becomes of its revocation (a
-   * process stopped mid-call, a revocation that failed). Absent, as the CLI
-   * sends it, the key never expires. An instance from before this field
-   * strips it and mints a key that never expires; the caller revokes it all
-   * the same.
+   * The key expires on its own this many seconds after the mint, from a
+   * minute to a day. Two uses ask it: a key for one act of a sibling tool
+   * (PRDCT-4393), which ends whatever becomes of its revocation (a process
+   * stopped mid-call, a revocation that failed); and a machine's one-day key
+   * (a command line signed in as a service account asks 86400, PRDCT-6096).
+   * Absent, as a person's CLI sends it, the key never expires. An instance
+   * from before this field strips it and mints a key that never expires (the
+   * caller revokes it all the same); an instance whose chassis is older than
+   * the one-day ceiling refuses a lifetime above an hour with 400
+   * `validation_error`.
    */
-  expiresInSeconds: z.number().int().min(60).max(3600).optional()
+  expiresInSeconds: z.number().int().min(60).max(86400).optional()
 });
 export type SsoCliConnect = z.infer<typeof ssoCliConnectSchema>;

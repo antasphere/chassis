@@ -63,6 +63,15 @@ import { exportJWK, generateKeyPair, SignJWT, type JWK } from 'jose';
  *    goes through the chassis's own schema before it is sent (PRDCT-2677):
  *    a fake answer the chassis could not parse throws in the test that
  *    produced it.
+ *  - Declared routes (PRDCT-6096): `route(method, path, handler, { scope })`
+ *    lets a suite (the chassis's own, or a tool's) stand up any route of the
+ *    hub's `/api/v1` the fake does not model, behind the same bearer check as
+ *    `/orgs` and, with `scope`, the hub's 403 `insufficient_scope`; every
+ *    request one received lands in `routeRequests`, refused ones included,
+ *    and `clearRoutes()` forgets them all. A route the fake models always
+ *    wins over a declared one. `expireAccessTokens(sub)` forgets a subject's
+ *    live access tokens and keeps their refresh families: the next request
+ *    answers 401 and a refresh heals it.
  *
  * Access tokens still carry the TRANSITIONAL advisory org claims the real
  * hub emits through the compat window ({role, workspace_id, …}) — the tool
@@ -168,6 +177,26 @@ export interface FakePriceRow {
   /** The quantity each account uses free every month before the price applies; 0 when absent. */
   freeQuantityPerMonth?: number | undefined;
 }
+
+/** What a declared route's handler is told of the request (`FakeHub.route`, PRDCT-6096). */
+export interface FakeHubRouteRequest {
+  method: string;
+  /** The path under `/api/v1`, like `/probes`. */
+  path: string;
+  query: URLSearchParams;
+  /** The subject and the scopes of the bearer that asked. */
+  sub: string;
+  scopes: string[];
+  /** The `X-Workspace-Id` header, null when absent. */
+  workspaceId: string | null;
+  /** The JSON body, null when absent or not JSON. */
+  body: unknown;
+}
+/** What a declared route answers: a status and a JSON body, or `'drop'` to cut the connection without answering. */
+export type FakeHubRouteAnswer = { status: number; body?: unknown } | 'drop';
+export type FakeHubRouteHandler = (
+  request: FakeHubRouteRequest
+) => FakeHubRouteAnswer | Promise<FakeHubRouteAnswer>;
 
 /** The credits a new organization is granted at the hub (the sign-up grant). */
 const SIGNUP_GRANT = 5_000;
@@ -326,6 +355,19 @@ export class FakeHub {
     sourceRef: string;
   }> = [];
 
+  // ── Declared routes (PRDCT-6096) ──────────────────────────────────────
+  /** `<METHOD> /api/v1<path>` → the handler and the scope it requires. */
+  private readonly declaredRoutes = new Map<string, { handler: FakeHubRouteHandler; scope?: string }>();
+  /** Every request a declared route received, refused ones included, in order. */
+  readonly routeRequests: Array<{
+    method: string;
+    path: string;
+    auth: string | null;
+    workspaceId: string | null;
+    contentType: string | null;
+    body: unknown;
+  }> = [];
+
   private constructor(
     private readonly server: Server,
     readonly issuer: string,
@@ -450,6 +492,37 @@ export class FakeHub {
     for (const [token, record] of this.accessTokens) {
       if (record.sub === sub) this.accessTokens.delete(token);
     }
+  }
+
+  /**
+   * Forget a subject's live access tokens and keep their refresh families:
+   * the next request with one answers 401 and a refresh heals it (an access
+   * token that reached its expiry while the tool still held it).
+   */
+  expireAccessTokens(sub: string): void {
+    for (const [token, record] of this.accessTokens) {
+      if (record.sub === sub) this.accessTokens.delete(token);
+    }
+  }
+
+  /**
+   * Declare a route of the hub's `/api/v1` the fake does not model
+   * (`path` like `/probes`, without the `/api/v1` prefix). Its requests pass
+   * the bearer check of `/orgs` (401 `invalid_token`) and, when `opts.scope`
+   * is set, need that scope on the bearer (403 `insufficient_scope`) before
+   * the handler is asked. A route the fake models always wins. Declaring the
+   * same method and path again replaces the handler.
+   */
+  route(method: string, path: string, handler: FakeHubRouteHandler, opts: { scope?: string } = {}): void {
+    this.declaredRoutes.set(`${method.toUpperCase()} /api/v1${path}`, {
+      handler,
+      ...(opts.scope !== undefined ? { scope: opts.scope } : {})
+    });
+  }
+
+  /** Forget every declared route (`routeRequests` is kept). */
+  clearRoutes(): void {
+    this.declaredRoutes.clear();
   }
 
   /** Number of refresh-grant presentations seen so far (single-flight pins). */
@@ -614,7 +687,71 @@ export class FakeHub {
     if (req.method === 'POST' && url.pathname === '/api/v1/usage/check') {
       return this.handleUsageCheck(req, res);
     }
+    const declared = this.declaredRoutes.get(`${req.method ?? ''} ${url.pathname}`);
+    if (declared) return this.handleDeclaredRoute(req, res, url, declared);
     sendJson(res, 404, { error: 'not_found' });
+  }
+
+  // ── A declared route (PRDCT-6096): the bearer, the scope, the handler ──
+  private async handleDeclaredRoute(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    declared: { handler: FakeHubRouteHandler; scope?: string }
+  ): Promise<void> {
+    let body: unknown = null;
+    const raw = await readBody(req);
+    if (raw !== '') {
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        body = null;
+      }
+    }
+    const header = req.headers['x-workspace-id'];
+    const workspaceId = (Array.isArray(header) ? header[0] : header) ?? null;
+    const method = req.method ?? '';
+    const path = url.pathname.slice('/api/v1'.length);
+    this.routeRequests.push({
+      method,
+      path,
+      auth: req.headers.authorization ?? null,
+      workspaceId,
+      contentType: req.headers['content-type'] ?? null,
+      body
+    });
+    const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1] ?? null;
+    const record = bearer ? this.accessTokens.get(bearer) : undefined;
+    if (!record || record.expMs <= Date.now() || !record.aud.includes(this.apiResource)) {
+      return sendJson(res, 401, { error: { code: 'invalid_token', message: 'Unauthorized' } });
+    }
+    const scopes = record.scope.split(' ').filter(Boolean);
+    if (declared.scope !== undefined && !scopes.includes(declared.scope)) {
+      return sendJson(res, 403, {
+        error: {
+          code: 'insufficient_scope',
+          message: `This credential was not granted "${declared.scope}"`
+        }
+      });
+    }
+    const answer = await declared.handler({
+      method,
+      path,
+      query: url.searchParams,
+      sub: record.sub,
+      scopes,
+      workspaceId,
+      body
+    });
+    if (answer === 'drop') {
+      // The socket, not the request: once the body has been read,
+      // `req.destroy()` leaves the connection open and the caller waits out
+      // its own timeout instead of seeing a cut connection.
+      req.socket.destroy();
+      return;
+    }
+    if (answer.body !== undefined) return sendJson(res, answer.status, answer.body);
+    res.writeHead(answer.status).end();
   }
 
   /** Set what `GET /usage/entitlements` answers for one account (the tier's defaults plus overrides). */

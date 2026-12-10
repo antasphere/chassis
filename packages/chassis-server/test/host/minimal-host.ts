@@ -36,5 +36,6 @@ export const host: ChassisTestHost<HostBootResult, HostBootOverrides> = {
   probeRoute: THINGS_ROUTE,
   webhooks: true,
   siblings: true,
+  hub: true,
   connections: { seen: connectionDeliveriesSeen, fieldsSeen: connectionFieldsSeen }
 };

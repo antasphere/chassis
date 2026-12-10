@@ -13,6 +13,7 @@ import type {
   BootResult,
   SiblingOutcome,
   ToolDefinition,
+  ToolHub,
   ToolSiblings
 } from '@antasphere/chassis-server';
 import { createScopeAllowlist, requireAuth } from '@antasphere/chassis-server/middleware';
@@ -66,8 +67,8 @@ const contract = defineChassisContract({
 
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
 type NoEnv = {};
-/** The minimal tool's domain: the sibling call alone, which its routes drive (PRDCT-4393). */
-export type ThingsDomain = { siblings: ToolSiblings };
+/** The minimal tool's domain: the sibling call its routes drive (PRDCT-4393) and the hub call the suite drives as a person (PRDCT-6096). */
+export type ThingsDomain = { siblings: ToolSiblings; hub: ToolHub };
 
 export type MinimalBootOverrides = BootOverrides;
 export type MinimalBootResult = BootResult<NoEnv, ThingsDomain>;
@@ -107,7 +108,7 @@ export const minimalTool: ToolDefinition<NoEnv, ThingsDomain> = {
     }),
     contractRoutes: defineChassisRoutes(contract, THINGS_IDENTITY, THINGS_ROUTES_COPY)
   },
-  services: (core) => ({ siblings: core.siblings }),
+  services: (core) => ({ siblings: core.siblings, hub: core.hub }),
   // The sibling call (PRDCT-4393): the suite boots a second instance of this
   // tool as the sibling the fake hub lists under `twin`, and acts on it as
   // the person through `POST /things/sibling`.

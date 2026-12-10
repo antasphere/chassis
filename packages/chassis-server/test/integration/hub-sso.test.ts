@@ -164,11 +164,16 @@ describe('cloud edition: the SSO entrance', () => {
     // predicate boot.ts applies), never from the host descriptor: a real tool
     // declares a sibling source (the CRM's Meet) or a sibling call without
     // being the chassis's own test tool, and its sign-in rightly
-    // asks the scope.
+    // asks the scope. The tool's own `hubScopes` (PRDCT-6096) are read from
+    // the booted tool the same way, and asked beside the fixed list.
     const declaresSibling =
       (app.siblings?.declared.length ?? 0) > 0 ||
       [...(app.connections?.catalog.sources.values() ?? [])].some((source) => source.sibling !== undefined);
-    const expected = declaresSibling ? [...HUB_SSO_SCOPES, HUB_SSO_CONNECT_SCOPE] : [...HUB_SSO_SCOPES];
+    const expected = [
+      ...HUB_SSO_SCOPES,
+      ...(declaresSibling ? [HUB_SSO_CONNECT_SCOPE] : []),
+      ...(app.hub?.scopes ?? [])
+    ];
     expect(scope.split(' ').sort()).toEqual(expected.sort());
     expect(scope.split(' ')).toContain('orgs:create');
     expect(scope.split(' ')).not.toContain('account:write');
