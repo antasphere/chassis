@@ -161,10 +161,20 @@ export function otpRoutes(minted: string, workspaceId: string | null = 'w1'): Ro
   ];
 }
 
-/** The hub → tool exchange, minting the keys in order (the last one repeats). */
+/**
+ * The hub → tool exchange, minting the keys in order (the last one repeats).
+ * `cliConnect` plays a site that refuses a connect body (its answer, or
+ * undefined to mint): only a connect that mints takes the next key. `keyEnd`
+ * is the end the site answers for each key it mints (`apiKey.expiresAt`);
+ * without it the site answers none.
+ */
 export function exchangeRoutes(
   minted: string[],
-  opts: { toolToken?: (n: number) => { status: number; body: unknown } | undefined } = {}
+  opts: {
+    toolToken?: (n: number) => { status: number; body: unknown } | undefined;
+    cliConnect?: (body: unknown) => { status: number; body: unknown } | undefined;
+    keyEnd?: () => string | null;
+  } = {}
 ): Route[] {
   let tokenSeq = 0;
   let connectSeq = 0;
@@ -188,13 +198,15 @@ export function exchangeRoutes(
     {
       method: 'POST',
       path: /\/api\/v1\/sso\/cli-connect$/,
-      reply: () => {
+      reply: ({ body }) => {
+        const refusal = opts.cliConnect?.(body);
+        if (refusal) return refusal;
         connectSeq += 1;
         return {
           status: 201,
           body: {
             key: minted[Math.min(connectSeq, minted.length) - 1],
-            apiKey: MINTED_META,
+            apiKey: opts.keyEnd ? { ...MINTED_META, expiresAt: opts.keyEnd() } : MINTED_META,
             user: { id: 'u1', email: 'ada@x.co', name: 'Ada' },
             workspaceId: null
           }
