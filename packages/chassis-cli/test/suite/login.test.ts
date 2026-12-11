@@ -811,6 +811,43 @@ describe('login on the cloud: the Antasphere sign-in, then the exchange', () => 
     expect(JSON.stringify(loadCoreConfig(env, HUB_TOOL))).not.toContain(HUB_KEY);
   });
 
+  it('a person’s code sign-in over a machine’s login: the hub entry keeps neither the machine’s kind nor its name, and the exchange asks no life (PRDCT-6190)', async () => {
+    const env = await hubEnv();
+    // What `team login --api-key-stdin` leaves for a service account: its kind and the name the hub gave it.
+    seedHub(env, {
+      activeProfile: 'default',
+      profiles: {
+        default: {
+          apiKey: HUB_KEY,
+          baseUrl: HUB,
+          email: '25006c0f@service.invalid',
+          workspaceId: ORG,
+          kind: 'service',
+          name: 'Acme · machines'
+        } as Record<string, unknown>
+      }
+    });
+    const person = 'ant_personkey_secretsecretsecret123';
+    const minted = key('adakey');
+    const h = routedHarness(
+      [cloudInstanceRoute, revokeOk, ...otpRoutes(person, ORG), ...exchangeRoutes([minted]), meRoute()],
+      env
+    );
+    scripted(h, ['123456']);
+    expect(await run(['login', '--email', 'ada@x.co', '--api-url', 'http://tool'], h.io)).toBe(0);
+    expect(loadCoreConfig(env, HUB_TOOL)).toEqual({
+      activeProfile: 'default',
+      profiles: { default: { apiKey: person, baseUrl: HUB, email: 'ada@x.co', workspaceId: ORG } }
+    });
+    // A person's exchange: no life asked, no end kept.
+    const connects = h.wire.filter((c) => c.path.endsWith('/sso/cli-connect'));
+    expect(connects).toHaveLength(1);
+    expect(connects[0]!.body).not.toHaveProperty('expiresInSeconds');
+    expect(loadConfig(env).profiles.tool?.hubKeys).toEqual([
+      { hub: HUB, email: 'ada@x.co', apiKey: minted, mintedAt: expect.any(String) }
+    ]);
+  });
+
   it('--email naming the SAME account as the stored login (any case): no question, no new sign-in, the exchange alone', async () => {
     const env = await hubEnv();
     seedHubLogin(env);
