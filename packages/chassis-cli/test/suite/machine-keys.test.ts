@@ -156,9 +156,9 @@ describe('a machine’s keys end', () => {
   });
   it('a kept key whose end is less than a minute away is never sent: the same command mints its successor', async () => {
     const env = await envWith('service', [
-      { ...kept(HUB, MACHINE, OLD), expiresAt: new Date(Date.now() + 30_000).toISOString() }
+      { ...kept(HUB, MACHINE, OLD), expiresAt: new Date(Date.now() + 59_000).toISOString() }
     ]);
-    // The site would still accept the old key, for thirty seconds more: the one-minute margin keeps it off the wire.
+    // The site would still accept the old key, for 59 seconds more: the one-minute margin keeps it off the wire.
     const h = routedHarness(routes([OLD, NEW]), env);
     expect(await run(['files', 'list'], h.io)).toBe(0);
     expect(filesAuth(h)).toEqual([`Bearer ${NEW}`]);
@@ -225,4 +225,41 @@ describe('a machine’s keys end', () => {
     expect(keys[0]!.expiresAt).toBe(answered);
     expect(Date.parse(keys[0]!.expiresAt!) - Date.parse(keys[0]!.mintedAt)).toBeLessThan(DAY_MS - HOUR_MS);
   });
+
+  it('an end the tool answers past the day asked is not kept: the kept key ends a day after its mint', async () => {
+    const env = await envWith('service', []);
+    const keyEnd = () => new Date(Date.now() + 2 * DAY_MS).toISOString();
+    const h = routedHarness(routes([NEW], { keyEnd }), env);
+    expect(await run(['files', 'list'], h.io)).toBe(0);
+    expect(connects(h)[0]!.body).toMatchObject({ expiresInSeconds: 86_400 });
+
+    const keys = loadConfig(env).profiles.work?.hubKeys ?? [];
+    expect(keys).toHaveLength(1);
+    expect(keys[0]).toMatchObject({ hub: HUB, apiKey: NEW });
+    // The life asked caps the end kept, whatever the tool says.
+    expect(Date.parse(keys[0]!.expiresAt!) - Date.parse(keys[0]!.mintedAt)).toBe(DAY_MS);
+  });
+
+  // A refusal of the day that is not the 400 validation_error of a tool from before the rule:
+  // said as the tool's own sentence, exit 1 (3 for a refusal of the person, a 403).
+  const otherRefusals: Array<[string, number, string, number]> = [
+    ['a 400 with another code', 400, 'bad_request', 1],
+    ['a 403', 403, 'tool_access_denied', 3]
+  ];
+  for (const [what, status, code, exit] of otherRefusals) {
+    it(`a tool that refuses the day with ${what} is not asked again for an hour: the command fails, nothing is kept`, async () => {
+      const env = await envWith('service', []);
+      const refuseAll = () => ({ status, body: { error: { code, message: `The tool says no (${code}).` } } });
+      const h = routedHarness(routes([NEW], { cliConnect: refuseAll }), env);
+      expect(await run(['files', 'list'], h.io)).toBe(exit);
+      expect(h.err()).toContain(`The tool says no (${code}).`);
+      // One ask, the day's; never the hour's.
+      expect(connects(h).map((c) => (c.body as { expiresInSeconds?: number }).expiresInSeconds)).toEqual([
+        86_400
+      ]);
+      expect(toolTokens(h)).toHaveLength(1);
+      expect(filesAuth(h)).toEqual([]);
+      expect(loadConfig(env).profiles.work?.hubKeys ?? []).toEqual([]);
+    });
+  }
 });
