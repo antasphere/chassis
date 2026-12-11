@@ -279,8 +279,11 @@ export function registerAuthCommands<TClient extends ChassisClient<string>>(
    * hub is the caller's, the one its email code ran at: never read from the
    * entry as it stands at the write, which another command may have removed
    * meanwhile (a key of one hub is never filed under another). The hub file's
-   * active login is set only when it held no profile at all. Answers the
-   * entry's name.
+   * active login is set only when it held no profile at all. A code sign-in
+   * is always a person's: a service account's `kind` and the `name` the team
+   * command line keeps beside it (PRDCT-6107) go, so the tool keys minted for
+   * this login never end on their own and no line names the person by the
+   * machine's name (PRDCT-6190). Answers the entry's name.
    */
   function writeLogin(
     target: { name: string; hub: string } | { hub: string },
@@ -291,7 +294,11 @@ export function registerAuthCommands<TClient extends ChassisClient<string>>(
       const first = Object.keys(hubConfig.profiles).length === 0;
       const hub = target.hub;
       const name = 'name' in target ? target.name : entryFor(hubConfig, hub);
-      const entry = hubConfig.profiles[name];
+      const {
+        kind: _kind,
+        name: _name,
+        ...entry
+      }: CliProfile & { name?: unknown } = hubConfig.profiles[name] ?? {};
       hubConfig.profiles[name] = {
         ...entry,
         apiKey: completed.key,
