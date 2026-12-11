@@ -59,12 +59,18 @@ const expireTtl = () => sleep(DIALS.reconcileTtlMs + 40);
  * freezes it once the TTL has expired, so the pass and the requests after it
  * read the same instant however late a loaded machine delivers them; the
  * TTL and the throttle are never measured against the wall clock between
- * them (PRDCT-6102). Every other test reads real time.
+ * them (PRDCT-6102). Every other test reads real time. A frozen clock is
+ * then moved to the last instant still inside the window (`advance`), so
+ * the test holds the window's length, not only that it exists.
  */
 let frozenAt: number | undefined;
 const now = () => frozenAt ?? Date.now();
 const freeze = () => {
   frozenAt = Date.now();
+};
+/** Move the frozen clock forward by `ms` (real time stays where it is). */
+const advance = (ms: number) => {
+  frozenAt = (frozenAt ?? Date.now()) + ms;
 };
 const unfreeze = () => {
   frozenAt = undefined;
@@ -244,12 +250,13 @@ describe('login-time reconciliation (the fail-closed assertLogin pass)', () => {
       hub.orgsMode = 'http500';
       try {
         await expireTtl();
-        freeze(); // the probe and the two reloads after it read one instant: inside retryMs
+        freeze(); // the probe and the two reloads after it read the reconciler's clock, never the wall clock
         const before = orgFetches();
         const first = await readJson(await me(rickCookie));
         expect(first.workspaces.length).toBeGreaterThanOrEqual(2); // ORG_ONE + ORG_TWO intact
         expect(orgFetches()).toBe(before + 1);
-        // Within retryMs: no second probe, still 200 on local state.
+        // Within retryMs (its last millisecond): no second probe, still 200 on local state.
+        advance(DIALS.retryMs - 1);
         expect((await me(rickCookie)).status).toBe(200);
         expect((await me(rickCookie)).status).toBe(200);
         expect(orgFetches()).toBe(before + 1);
@@ -293,7 +300,7 @@ describe('login-time reconciliation (the fail-closed assertLogin pass)', () => {
   describe('cost discipline: cache, single-flight — and machine credentials reconcile too', () => {
     it('N concurrent reloads share ONE fetch; a fresh cache costs zero', async () => {
       await expireTtl();
-      freeze(); // the racers' pass and the ninth reload read one instant: inside the TTL
+      freeze(); // the racers' pass and the ninth reload read the reconciler's clock, never the wall clock
       hub.orgsDelayMs = 100; // hold all racers in flight together
       try {
         const before = orgFetches();
@@ -304,6 +311,7 @@ describe('login-time reconciliation (the fail-closed assertLogin pass)', () => {
           hub.orgsDelayMs = 0;
         }
         expect(orgFetches()).toBe(before + 1); // single-flight
+        advance(DIALS.reconcileTtlMs - 1); // the TTL's last millisecond
         expect((await me(rickCookie)).status).toBe(200); // within the TTL
         expect(orgFetches()).toBe(before + 1); // cache hit, no fetch
       } finally {
