@@ -53,6 +53,22 @@ const DIALS = {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Let the per-user reconcile cache expire so the next request runs a fresh pass. */
 const expireTtl = () => sleep(DIALS.reconcileTtlMs + 40);
+/**
+ * The reconciler's clock (`hubNow`): real time, unless a test freezes it. A
+ * test that asserts a cache hit (or the retry throttle) right after a pass
+ * freezes it once the TTL has expired, so the pass and the requests after it
+ * read the same instant however late a loaded machine delivers them; the
+ * TTL and the throttle are never measured against the wall clock between
+ * them (PRDCT-6102). Every other test reads real time.
+ */
+let frozenAt: number | undefined;
+const now = () => frozenAt ?? Date.now();
+const freeze = () => {
+  frozenAt = Date.now();
+};
+const unfreeze = () => {
+  frozenAt = undefined;
+};
 
 let container: StartedPostgreSqlContainer;
 let hub: FakeHub;
@@ -71,7 +87,7 @@ beforeAll(async () => {
       // The break-glass lifeboat suite below acts as the setup operator.
       SUPERADMIN_EMAILS: OWNER.email
     },
-    { hubDials: DIALS }
+    { hubDials: DIALS, hubNow: now }
   );
   const res = await app.app.request(
     '/api/v1/setup',
@@ -228,6 +244,7 @@ describe('login-time reconciliation (the fail-closed assertLogin pass)', () => {
       hub.orgsMode = 'http500';
       try {
         await expireTtl();
+        freeze(); // the probe and the two reloads after it read one instant: inside retryMs
         const before = orgFetches();
         const first = await readJson(await me(rickCookie));
         expect(first.workspaces.length).toBeGreaterThanOrEqual(2); // ORG_ONE + ORG_TWO intact
@@ -238,6 +255,7 @@ describe('login-time reconciliation (the fail-closed assertLogin pass)', () => {
         expect(orgFetches()).toBe(before + 1);
       } finally {
         hub.orgsMode = 'ok';
+        unfreeze();
       }
       expect(await membershipRow(ORG_TWO, rick.email)).toEqual([
         { role: 'member', origin: 'hub', is_active: true }
@@ -275,18 +293,22 @@ describe('login-time reconciliation (the fail-closed assertLogin pass)', () => {
   describe('cost discipline: cache, single-flight — and machine credentials reconcile too', () => {
     it('N concurrent reloads share ONE fetch; a fresh cache costs zero', async () => {
       await expireTtl();
+      freeze(); // the racers' pass and the ninth reload read one instant: inside the TTL
       hub.orgsDelayMs = 100; // hold all racers in flight together
-      let before: number;
       try {
-        before = orgFetches();
-        const responses = await Promise.all(Array.from({ length: 8 }, () => me(rickCookie)));
-        for (const res of responses) expect(res.status).toBe(200);
+        const before = orgFetches();
+        try {
+          const responses = await Promise.all(Array.from({ length: 8 }, () => me(rickCookie)));
+          for (const res of responses) expect(res.status).toBe(200);
+        } finally {
+          hub.orgsDelayMs = 0;
+        }
+        expect(orgFetches()).toBe(before + 1); // single-flight
+        expect((await me(rickCookie)).status).toBe(200); // within the TTL
+        expect(orgFetches()).toBe(before + 1); // cache hit, no fetch
       } finally {
-        hub.orgsDelayMs = 0;
+        unfreeze();
       }
-      expect(orgFetches()).toBe(before + 1); // single-flight
-      expect((await me(rickCookie)).status).toBe(200); // within the TTL
-      expect(orgFetches()).toBe(before + 1); // cache hit, no fetch
     });
 
     it('an API key into a projected workspace reconciles like a session (a key IS its user)', async () => {
