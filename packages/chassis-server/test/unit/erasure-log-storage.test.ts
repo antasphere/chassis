@@ -137,13 +137,22 @@ describe('StorageErasureLog (ERASURE_LOG_STORE=storage)', () => {
     const refusing = {
       put: async () => {
         throw new Error('bucket gone');
-      }
+      },
+      list: async () => []
     } as unknown as LocalStorageDriver;
     const log = new StorageErasureLog(refusing, dir, logger, KEY);
     await expect(log.append({ id: 'u1', email: 'a@example.com' })).resolves.toBeUndefined();
     expect(lines.map((l) => [l.level, l.msg])).toEqual([
       ['error', 'erasure tombstone: could not store — a restore may resurrect this user']
     ]);
+  });
+
+  it('refuses at construction a storage driver that cannot list a prefix (a driver written before 2.2.0)', () => {
+    const { logger } = recordingLogger();
+    const unlisting = { put: async () => undefined } as unknown as LocalStorageDriver;
+    expect(() => new StorageErasureLog(unlisting, dir, logger, KEY)).toThrow(
+      'ERASURE_LOG_STORE=storage needs a storage driver that can list a prefix'
+    );
   });
 
   it('the object key never collides with a content-addressed blob key and carries no path', () => {
