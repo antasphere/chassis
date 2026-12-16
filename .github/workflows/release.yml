@@ -105,21 +105,58 @@ jobs:
       - run: npm install -g npm@latest
       - run: pnpm install --frozen-lockfile
       - run: pnpm turbo lint typecheck test build
+      # The release-script tests (the dist-tag rule among them) run before anything ships.
+      - run: node --test scripts/release.test.mjs
+      # The dist-tag comes from ONE place, `distTagOf` in scripts/release.mjs:
+      # `next` for a version with a hyphen (a release candidate), none for a
+      # plain release (npm's default, `latest`). This step fails the run when a
+      # pre-release would get anything but `next`, and prints the exact publish
+      # command of each package without running it.
+      - name: The dist-tag, and the commands the publish will run
+        id: tag
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          DIST_TAG="$(node scripts/release.mjs dist-tag)"
+          case "$VERSION" in
+            *-*)
+              if [ "$DIST_TAG" != "next" ]; then
+                echo "::error::${VERSION} is a pre-release but its dist-tag resolved to '${DIST_TAG}', not 'next': nothing is published"
+                exit 1
+              fi ;;
+            *)
+              if [ -n "$DIST_TAG" ]; then
+                echo "::error::${VERSION} is a plain release but its dist-tag resolved to '${DIST_TAG}': nothing is published"
+                exit 1
+              fi ;;
+          esac
+          for PKG in chassis-contract chassis-db chassis-sdk chassis-server chassis-cli; do
+            echo "would run: npm publish <${PKG}.tgz> --access public${DIST_TAG:+ --tag $DIST_TAG}"
+          done
+          echo "dist_tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
       # Dependency order (contract, db, sdk, server, cli), so a package never
-      # lands on npm before a sibling it depends on.
+      # lands on npm before a sibling it depends on. A pre-release publishes
+      # chassis-contract FIRST and alone, reads its dist-tags back, and stops
+      # before the four others when `latest` moved.
       #
       # Each package is packed by pnpm and the tarball published by npm: pnpm
       # pack rewrites the `workspace:*` ranges to the released version (npm
       # publish from the directory would ship them as written, uninstallable),
       # and npm publish is what performs the OIDC exchange.
       - name: Publish the five packages
+        env:
+          DIST_TAG: ${{ steps.tag.outputs.dist_tag }}
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
+          TAG_ARGS=()
+          if [ -n "$DIST_TAG" ]; then TAG_ARGS=(--tag "$DIST_TAG"); fi
           PUBLISHED=()
           SKIPPED=()
-          for PKG in chassis-contract chassis-db chassis-sdk chassis-server chassis-cli; do
-            DIR="packages/$PKG"
+          publish_one() {
+            local PKG="$1"
+            local DIR="packages/$PKG"
+            local NAME PKG_VERSION FOUND PACK_DIR
             NAME="$(node -p "require('./$DIR/package.json').name")"
             PKG_VERSION="$(node -p "require('./$DIR/package.json').version")"
             if [ "$PKG_VERSION" != "$VERSION" ]; then
@@ -133,14 +170,14 @@ jobs:
             if [ "$FOUND" = "$VERSION" ]; then
               echo "${NAME}@${VERSION} is already on npm — skipped"
               SKIPPED+=("${NAME}@${VERSION}")
-              continue
+              return 0
             fi
             PACK_DIR="$(mktemp -d)"
             (cd "$DIR" && pnpm pack --pack-destination "$PACK_DIR" >/dev/null)
             # The packument lags a publish by minutes, so right after a manual
             # publish the view above still answers 404 and npm refuses the
             # second publish by name: that refusal IS the skip, not a failure.
-            if npm publish "$PACK_DIR"/*.tgz --access public 2>&1 | tee "$PACK_DIR/publish.log"; then
+            if npm publish "$PACK_DIR"/*.tgz --access public "${TAG_ARGS[@]}" 2>&1 | tee "$PACK_DIR/publish.log"; then
               PUBLISHED+=("${NAME}@${VERSION}")
             elif grep -q "cannot publish over the previously published versions" "$PACK_DIR/publish.log"; then
               echo "${NAME}@${VERSION} is already on npm (the packument lagged) — skipped"
@@ -148,9 +185,25 @@ jobs:
             else
               exit 1
             fi
-          done
+          }
+          if [ -n "$DIST_TAG" ]; then
+            CONTRACT="$(node -p "require('./packages/chassis-contract/package.json').name")"
+            LATEST_BEFORE="$(npm view "$CONTRACT" dist-tags.latest)"
+            publish_one chassis-contract
+            sleep 10
+            echo "dist-tags of ${CONTRACT} after the first publish:"
+            npm view "$CONTRACT" dist-tags --json
+            LATEST_AFTER="$(npm view "$CONTRACT" dist-tags.latest)"
+            if [ "$LATEST_AFTER" != "$LATEST_BEFORE" ]; then
+              echo "::error::${CONTRACT}: latest moved from ${LATEST_BEFORE} to ${LATEST_AFTER} — the four other packages are NOT published"
+              exit 1
+            fi
+            for PKG in chassis-db chassis-sdk chassis-server chassis-cli; do publish_one "$PKG"; done
+          else
+            for PKG in chassis-contract chassis-db chassis-sdk chassis-server chassis-cli; do publish_one "$PKG"; done
+          fi
           {
-            echo "### chassis ${VERSION} on npm (trusted publishing)"
+            echo "### chassis ${VERSION} on npm (trusted publishing${DIST_TAG:+, dist-tag $DIST_TAG})"
             echo
             echo "Published:"
             if [ ${#PUBLISHED[@]} -eq 0 ]; then echo "- nothing"; fi

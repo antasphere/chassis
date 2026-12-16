@@ -41,6 +41,8 @@ jobs:
             console.log(`one version for every package: ${root}`);
           '
       - run: pnpm turbo lint typecheck test build
+      # The release script's own tests: the one dist-tag rule, the guard's release candidates.
+      - run: node --test scripts/release.test.mjs
       - run: pnpm format:check
 
   # The chassis-server integration suite starts a real Postgres through
