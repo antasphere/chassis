@@ -3,6 +3,7 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client
 } from '@aws-sdk/client-s3';
@@ -97,6 +98,25 @@ export class S3StorageDriver implements StorageDriver {
     // S3 DeleteObject is idempotent (no error on a missing key); a real
     // failure propagates and the caller decides whether it is fatal.
     await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+  }
+
+  async list(prefix: string): Promise<string[]> {
+    const out: string[] = [];
+    let token: string | undefined;
+    do {
+      const res = await this.client.send(
+        new ListObjectsV2Command({
+          Bucket: this.bucket,
+          Prefix: prefix,
+          ...(token ? { ContinuationToken: token } : {})
+        })
+      );
+      for (const object of res.Contents ?? []) {
+        if (object.Key !== undefined) out.push(object.Key);
+      }
+      token = res.IsTruncated ? res.NextContinuationToken : undefined;
+    } while (token);
+    return out.sort();
   }
 
   async healthcheck(): Promise<void> {

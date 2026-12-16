@@ -30,6 +30,12 @@ export interface StorageDriver {
   exists(key: string): Promise<boolean>;
   head(key: string): Promise<HeadResult | null>;
   delete(key: string): Promise<void>;
+  /**
+   * Every key that starts with `prefix`, sorted (PRDCT-6525: the erasure
+   * record kept as one object per tombstone). A prefix nothing is under
+   * answers an empty list; a transport or permission error propagates.
+   */
+  list(prefix: string): Promise<string[]>;
   /** Boot probe: throw when the backing store is not writable. */
   healthcheck(): Promise<void>;
 }
