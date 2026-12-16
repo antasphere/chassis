@@ -144,8 +144,12 @@ export async function bootPlatform<
   db.pool.on('release', (_err, client) => client.off('error', logCheckedOut));
   // The last resort: an exception nothing caught closes this replica's
   // surface (503 service_closed, as a refused tombstone does) instead of
-  // ending the process with every request in flight.
-  closeOnUncaughtException(state, logger);
+  // ending the process with every request in flight; UNCAUGHT_EXCEPTION=exit
+  // ends the process instead, for a host that starts a fresh one (PRDCT-6525).
+  closeOnUncaughtException(state, logger, {
+    mode: env.UNCAUGHT_EXCEPTION,
+    ...(overrides.uncaughtExit ? { exit: overrides.uncaughtExit } : {})
+  });
   await db.pool.query('SELECT 1');
   logger.info('database reachable');
 

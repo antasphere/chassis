@@ -516,6 +516,8 @@ export interface BootOverrides<TToolOverrides = never> {
   siblingFetch?: typeof fetch | undefined;
   /** The transport of the hub call (`core.hub.request`, identity/hub-request.ts) to the hub's `/api/v1`, for a suite that stands in for the hub's answers. */
   hubRequestFetch?: typeof fetch | undefined;
+  /** How the process ends under `UNCAUGHT_EXCEPTION=exit` (state.ts), for a suite that watches the exit without ending its runner. */
+  uncaughtExit?: ((code: number) => void) | undefined;
 }
 
 export interface BootResult<
