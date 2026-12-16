@@ -124,14 +124,18 @@ describe.skipIf(!host.release)('the release step (PRDCT-6525)', () => {
       DATABASE_URL: 'postgres://nobody:nothing@127.0.0.1:1/unreachable',
       DATABASE_DIRECT_URL: withAppName(url, 'release-direct')
     });
-    // pool.end() answers before the sockets are gone: the server's view settles within moments.
-    const deadline = Date.now() + 10_000;
+    // Nothing else connects to this database: any session but the probe's own
+    // is one the release left open (pg-boss names its own `pgboss`). pool.end()
+    // answers before the sockets are gone: the server's view settles within moments.
+    // Two seconds, well under pg-pool's ten-second idle timeout, which would
+    // close a forgotten pool's connections on its own and hide the leak.
+    const deadline = Date.now() + 2_000;
     let open: Array<{ application_name: string }> = [];
     for (;;) {
       open = await query<{ application_name: string }>(
         url,
         `SELECT application_name FROM pg_stat_activity
-          WHERE datname = current_database() AND application_name LIKE 'release-%'`
+          WHERE datname = current_database() AND pid <> pg_backend_pid()`
       );
       if (open.length === 0 || Date.now() > deadline) break;
       await new Promise((r) => setTimeout(r, 100));
