@@ -40,6 +40,47 @@ export interface StorageDriver {
   healthcheck(): Promise<void>;
 }
 
+/** What a presigned PUT signs (PRDCT-6525): the exact type, size and SHA-256 of the bytes it accepts. */
+export interface PresignPutOptions {
+  contentType: string;
+  sizeBytes: number;
+  /** The SHA-256 of the bytes, base64 (the form S3's `x-amz-checksum-sha256` header carries). */
+  sha256Base64: string;
+  expiresInSeconds: number;
+}
+
+export interface PresignedPut {
+  url: string;
+  /** Exactly the headers the signature covers (the host aside): the client sends these and no others. */
+  headers: Record<string, string>;
+}
+
+export interface ChecksumHead {
+  sizeBytes: number;
+  /** The object's full SHA-256 as the store kept it (base64), or null when it kept none. */
+  sha256Base64: string | null;
+}
+
+/**
+ * The direct-upload capability (`FILES_DIRECT_UPLOAD=true`, PRDCT-6525): a
+ * bucket the client can write to with a presigned PUT. The S3 driver has it;
+ * the local driver does not (a direct upload needs a bucket).
+ */
+export interface DirectUploadStorage {
+  presignPut(key: string, opts: PresignPutOptions): Promise<PresignedPut>;
+  /** Size and stored SHA-256 of an object; null when it does not exist. */
+  headChecksum(key: string): Promise<ChecksumHead | null>;
+  /** Server-side copy; `contentType` replaces the copied object's type when given. */
+  copy(from: string, to: string, opts?: { contentType?: string }): Promise<void>;
+}
+
+export function supportsDirectUpload(driver: StorageDriver): driver is StorageDriver & DirectUploadStorage {
+  const d = driver as Partial<DirectUploadStorage>;
+  return (
+    typeof d.presignPut === 'function' && typeof d.headChecksum === 'function' && typeof d.copy === 'function'
+  );
+}
+
 const SHA256_RE = /^[a-f0-9]{64}$/;
 
 /**

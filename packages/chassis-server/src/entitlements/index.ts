@@ -13,6 +13,7 @@ export {
   honoPath,
   isDeferringGate,
   registerEntitlementGate,
+  usageEmitter,
   type EntitlementCloud,
   type EntitlementGateDeps
 } from './gate.js';

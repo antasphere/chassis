@@ -121,6 +121,14 @@ const INVOKERS: Record<string, (c: Client) => Promise<unknown>> = {
   'GET /files': (c) => c.files(),
   'GET /files/{id}': (c) => c.file(SAMPLE_ID),
   'POST /files': (c) => c.uploadFile('n.txt', new Uint8Array([1])),
+  'POST /files/direct-uploads': (c) =>
+    c.startDirectUpload({
+      originalName: 'n.txt',
+      contentType: 'text/plain',
+      sizeBytes: 1,
+      sha256: 'a'.repeat(64)
+    }),
+  'POST /files/direct-uploads/complete': (c) => c.completeDirectUpload({ token: SAMPLE_TOKEN }),
   'DELETE /files/{id}': (c) => c.deleteFile(SAMPLE_ID)
 };
 
