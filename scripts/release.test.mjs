@@ -30,7 +30,7 @@ function repoAt(version) {
     );
   }
   const git = (...args) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
-  git('init', '-q');
+  git('init', '-q', '-b', 'main');
   git('-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'base');
   git('add', '-A');
   git('-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-q', '-m', 'files');
