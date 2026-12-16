@@ -43,8 +43,10 @@ import {
   isDeferringGate,
   registerEntitlementGate,
   type EntitlementCloud,
+  type EntitlementGateDeps,
   type ToolEntitlementDeclaration
 } from '../entitlements/index.js';
+import { registerDirectUploadGates } from './direct-upload-gates.js';
 import { constantTimeEquals } from '../util/index.js';
 import { isSecureSetupOrigin } from '../util/index.js';
 import { authBodyGuard } from '../middleware/index.js';
@@ -98,7 +100,8 @@ import { registerFileRoutes } from './index.js';
 import { registerExportRoutes } from './index.js';
 import type { AccountDeletionService } from '../accounts/index.js';
 import type { FileService } from '../files/index.js';
-import type { StorageDriver } from '../storage/index.js';
+import { createDirectUploadTokens, DirectUploadService } from '../files/index.js';
+import { supportsDirectUpload, type StorageDriver } from '../storage/index.js';
 
 /** Inline error body matching the wire shape; keeps openapi handlers typed. */
 const err = (code: string, message: string) => ({ error: { code, message } });
@@ -493,7 +496,9 @@ export function createApiApp<
   };
   api.use('*', (c, next) => {
     const path = c.req.path;
-    if (path.startsWith('/api/v1/files')) return next();
+    // The direct-upload routes (PRDCT-6525) carry small JSON bodies, never
+    // bytes: they keep the default JSON cap, switch on or off.
+    if (path.startsWith('/api/v1/files') && !path.startsWith('/api/v1/files/direct-uploads')) return next();
     const verdict = toolBodyLimit?.(path);
     if (verdict === 'exempt') return next();
     return capped(verdict ?? jsonBodyCap)(c, next);
@@ -824,7 +829,7 @@ export function createApiApp<
   // that declares a meter, a limit or a feature is checked here and its
   // usage event emitted here, and no handler checks or emits by hand. The
   // dashboard, the CLI and the MCP tools all pass through it.
-  registerEntitlementGate(api, {
+  const gateDeps: EntitlementGateDeps = {
     declarations: deps.entitlements.routes,
     tool: deps.entitlements,
     entitlements: registry.entitlements,
@@ -832,7 +837,11 @@ export function createApiApp<
     cloud: deps.entitlementCloud,
     source: async () => ({ instanceId: await instanceId(), edition: env.EDITION, version: env.APP_VERSION }),
     logger
-  });
+  };
+  registerEntitlementGate(api, gateDeps);
+  // Direct uploads (PRDCT-6525): judged and metered from the streamed upload's
+  // declaration, only while the switch is on (api/direct-upload-gates.ts).
+  if (env.FILES_DIRECT_UPLOAD) registerDirectUploadGates(api, gateDeps);
 
   // ── GET /instance — unauthenticated discovery ────────────────────────────
   api.openapi(instanceRoute, async (c) => {
@@ -1459,7 +1468,18 @@ export function createApiApp<
     // as a WHERE predicate.
     ...tool.api.filePolicy(deps.domain),
     fileDeleteRoute: tool.scopes.contractRoutes.fileDeleteRoute,
-    fileInUse: tool.copy.fileInUse
+    fileInUse: tool.copy.fileInUse,
+    // Direct uploads (PRDCT-6525): built only while the switch is on, and the
+    // env refuses the switch without the S3 driver.
+    directUploads:
+      env.FILES_DIRECT_UPLOAD && supportsDirectUpload(deps.storage)
+        ? new DirectUploadService(
+            deps.fileService,
+            deps.storage,
+            createDirectUploadTokens(deps.authSecret),
+            logger
+          )
+        : undefined
   });
   // The tool's own routes: AFTER the files routes, BEFORE the OpenAPI
   // document and the JSON 404. The tool keeps its own internal order.

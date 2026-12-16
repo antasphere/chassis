@@ -3,7 +3,7 @@ import { and, eq, isNull, ne } from 'drizzle-orm';
 import { user as userTable, workspaceMembers, workspaces, type Db } from '@antasphere/chassis-db';
 import type { AuditService } from '../audit/service.js';
 import type { Logger } from '../logger.js';
-import type { ErasureLog } from './erasure-log.js';
+import type { ErasureRecord } from './erasure-log.js';
 
 /**
  * Account deletion (GDPR erasure), shared by both delete surfaces: the
@@ -131,7 +131,7 @@ export class AccountDeletionService {
     /** Dedicated advisory-lock connections (mirrors packages/chassis-db migrate.ts). */
     private readonly connectionString: string,
     /** The append-only erasure tombstone (OPS-3): every completed erasure lands a line. */
-    private readonly erasureLog?: ErasureLog
+    private readonly erasureLog?: ErasureRecord
   ) {}
 
   /**

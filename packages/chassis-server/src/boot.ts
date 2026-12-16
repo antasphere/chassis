@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { z } from 'zod';
 import { APIError } from 'better-auth/api';
 import { AccountDeletionService, LastOwnerError } from './accounts/index.js';
-import { ErasureLog } from './accounts/index.js';
+import { ErasureLog, StorageErasureLog, type ErasureRecord } from './accounts/index.js';
 import { createApiApp } from './api/create-api.js';
 import { buildPepperRegistry } from './apikeys/index.js';
 import { ApiKeyService } from './apikeys/index.js';
@@ -369,7 +369,16 @@ export async function bootPlatform<
   // workspace data and survive the delete (ADR 006). The connection string
   // feeds the dedicated advisory-lock clients that serialize last-owner
   // removals (the migration-lock pattern).
-  const erasureLog = new ErasureLog(env.DATA_DIR, logger, authSecret);
+  //
+  // ERASURE_LOG_STORE=storage (PRDCT-6525) keeps the record in the storage
+  // driver's bucket, so the driver is BUILT here, before the record, in that
+  // mode only: its construction does no I/O (an S3 client object, or a path
+  // join for the local driver), and its probe stays where it was, below. The
+  // default (`data-dir`) builds nothing earlier than before.
+  const earlyStorage = env.ERASURE_LOG_STORE === 'storage' ? createStorageDriver(env) : null;
+  const erasureLog: ErasureRecord = earlyStorage
+    ? new StorageErasureLog(earlyStorage, env.DATA_DIR, logger, authSecret)
+    : new ErasureLog(env.DATA_DIR, logger, authSecret);
   const accountDeletion = new AccountDeletionService(db.db, audit, logger, env.DATABASE_URL, erasureLog);
 
   // The event bus exists before auth so identity-layer hooks can publish:
@@ -940,7 +949,7 @@ export async function bootPlatform<
   const apiKeys = new ApiKeyService(db.db, pepperRegistry, tool.identity.apiKeyPrefix, cachedReconcile);
   // Storage: probed at boot — /readyz stays red on an unwritable volume.
   state.reason = 'probing storage';
-  const storage = createStorageDriver(env);
+  const storage = earlyStorage ?? createStorageDriver(env);
   await storage.healthcheck();
   logger.info({ driver: storage.name }, 'storage writable');
   const fileService = new FileService(db.db, storage, join(env.DATA_DIR, 'tmp'), logger);

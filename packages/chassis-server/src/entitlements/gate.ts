@@ -608,29 +608,71 @@ export function entitlementGate(entry: RouteEntitlementEntry, deps: EntitlementG
 
     await next();
 
-    if (!metered || !entry.meter || c.res.status < 200 || c.res.status >= 300) return;
-    const after: EntitlementRequest = { ...ctx, audit: c.get('audit') };
-    const audit = after.audit;
-    const hubUser = actor.userId ? await deps.cloud!.hubSubject(actor.userId).catch(() => null) : null;
-    const event: UsageEvent = {
-      id: ulid(),
-      meter: entry.meter.key,
-      actionKey: entry.meter.key,
-      quantity: quantityOf(entry.meter, after),
-      unit: entry.meter.unit,
-      occurredAt: new Date().toISOString(),
-      workspaceId: actor.workspaceId,
-      accountRef: actor.accountRef!,
-      userId: hubUser,
-      // The hub's channel enum has no value for a share link: an anonymous
-      // surface reports the owner as if from a browser session (PRDCT-2634;
-      // a dedicated value is the hub's contract to add).
-      via: viewer ? 'session' : principal!.via,
-      ...(audit?.resourceType ? { resourceType: audit.resourceType } : {}),
-      ...(audit?.resourceId ? { resourceId: audit.resourceId } : {}),
-      source: await deps.source()
-    };
-    // Fire and forget: the queue write is durable and the request never waits on billing.
-    void deps.usage.emit(event);
+    await emitAfter(c, entry, deps, { ctx, actor, principal, viewer, metered });
+  };
+}
+
+/**
+ * After the handler: one usage event for a 2xx of a metered request, enriched
+ * with the user, the `via` and the resource the handler recorded for its
+ * audit row. Shared by the gate and by `usageEmitter`.
+ */
+async function emitAfter(
+  c: Context,
+  entry: RouteEntitlementEntry,
+  deps: EntitlementGateDeps,
+  req: {
+    ctx: EntitlementRequest;
+    actor: ActorRef;
+    principal: Principal | null;
+    viewer: boolean;
+    metered: boolean;
+  }
+): Promise<void> {
+  const { ctx, actor, principal, viewer, metered } = req;
+  if (!metered || !entry.meter || c.res.status < 200 || c.res.status >= 300) return;
+  const after: EntitlementRequest = { ...ctx, audit: c.get('audit') };
+  const audit = after.audit;
+  const hubUser = actor.userId ? await deps.cloud!.hubSubject(actor.userId).catch(() => null) : null;
+  const event: UsageEvent = {
+    id: ulid(),
+    meter: entry.meter.key,
+    actionKey: entry.meter.key,
+    quantity: quantityOf(entry.meter, after),
+    unit: entry.meter.unit,
+    occurredAt: new Date().toISOString(),
+    workspaceId: actor.workspaceId,
+    accountRef: actor.accountRef!,
+    userId: hubUser,
+    // The hub's channel enum has no value for a share link: an anonymous
+    // surface reports the owner as if from a browser session (PRDCT-2634;
+    // a dedicated value is the hub's contract to add).
+    via: viewer ? 'session' : principal!.via,
+    ...(audit?.resourceType ? { resourceType: audit.resourceType } : {}),
+    ...(audit?.resourceId ? { resourceId: audit.resourceId } : {}),
+    source: await deps.source()
+  };
+  // Fire and forget: the queue write is durable and the request never waits on billing.
+  void deps.usage.emit(event);
+}
+
+/**
+ * The emit half of the gate ALONE: nothing is judged before the handler, and
+ * after a 2xx the usage event is the one the gate would emit. For an action
+ * judged on one route and done on another (a direct upload, PRDCT-6525: the
+ * size and the price are judged when it starts, the bytes are recorded when
+ * it completes), so the event names what was recorded and an upload never
+ * completed is never billed.
+ */
+export function usageEmitter(entry: RouteEntitlementEntry, deps: EntitlementGateDeps): MiddlewareHandler {
+  return async (c, next) => {
+    const principal: Principal | null = c.get('principal') ?? null;
+    const ctx = requestOf(c, principal);
+    const viewer = viewerSurface(entry);
+    const actor = viewer && !deps.cloud ? null : await actorOf(entry, ctx, principal, deps.logger);
+    await next();
+    if (!actor) return;
+    const metered = Boolean(deps.cloud && actor.accountRef);
+    await emitAfter(c, entry, deps, { ctx, actor, principal, viewer, metered });
   };
 }
