@@ -9,7 +9,7 @@ import { defineChassisContract } from '@antasphere/chassis-contract';
 import { defineChassisRoutes } from '@antasphere/chassis-contract/routes';
 import { createPlatform, type BootResult, type ToolDefinition } from '../../src/index.js';
 import { createScopeAllowlist } from '../../src/middleware/index.js';
-import { endPool } from '../../src/testing/index.js';
+import { createDatabase, endPool } from '../../src/testing/index.js';
 import { THINGS_COPY, THINGS_IDENTITY, THINGS_ROUTES_COPY } from '../host/identity.js';
 
 /**
@@ -263,5 +263,28 @@ describe('the chassis with an empty tool', () => {
     expect((await booted.app.request('/api/v1/presentations', { headers: { cookie } })).status).toBe(404);
     const placeholder = await booted.app.request('/v/some-secret');
     expect(await placeholder.text()).toContain('No dashboard build found');
+  });
+});
+
+describe('a db slot written for 2.1 (one argument)', () => {
+  it('still gets DATABASE_POOL_MAX: boot sets the built pool, and leaves it at ten when the variable is unset (PRDCT-6525)', async () => {
+    // The empty tool's `db` ignores the boot's second argument.
+    expect(booted.db.pool.options.max).toBe(10);
+    const sized = await createPlatform(emptyTool).boot({
+      DATABASE_URL: await createDatabase(container, 'empty_tool_pool_max'),
+      DATA_DIR: await mkdtemp(join(tmpdir(), 'chassis-empty-tool-')),
+      AUTH_SECRET: 'integration-test-secret-0123456789abcdef0123456789abcdef',
+      SETUP_TOKEN,
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'error',
+      PUBLIC_BASE_URL: 'http://localhost:3000',
+      DATABASE_POOL_MAX: '3'
+    });
+    try {
+      expect(sized.db.pool.options.max).toBe(3);
+    } finally {
+      await sized.jobs.stop().catch(() => {});
+      await endPool(sized.db.pool);
+    }
   });
 });

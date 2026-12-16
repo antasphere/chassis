@@ -328,8 +328,13 @@ export interface ToolDefinition<
     /** Directory holding the built dashboard SPA. */
     publicDir: string;
   };
-  /** Slot 2: the pool + drizzle handle over the tool's merged schema. */
-  db: (url: string) => DbHandle;
+  /**
+   * Slot 2: the pool + drizzle handle over the tool's merged schema.
+   * `options.poolMax` is `DATABASE_POOL_MAX` (PRDCT-6525): forward it to
+   * `createDb`'s `max`. A tool whose function ignores it still gets the size
+   * when the variable is set: boot sets the built pool's `max` itself.
+   */
+  db: (url: string, options?: { poolMax?: number }) => DbHandle;
   /** Slot 3: the tool's own environment keys, merged into the chassis schema. */
   env?: EnvExtension<TEnvShape>;
   /** Slot 4: the scope vocabulary and the machine allowlist. */

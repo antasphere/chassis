@@ -142,7 +142,7 @@ export interface ConnectionServiceDeps<TDomain = unknown> {
   instanceName: string;
   /** The sibling connect's conversations (PRDCT-3774); null on an instance that is not on a hub. */
   sibling?: SiblingConnector | null | undefined;
-  /** `DATABASE_URL`: the sibling connect's lock takes a dedicated connection, never one of the pool. */
+  /** `DATABASE_DIRECT_URL` when set, else `DATABASE_URL`: the sibling connect's lock takes a dedicated connection, never one of the pool. */
   connectionString: string;
   /** How long the lock's dedicated connection may live (the connect's budget plus headroom by default). */
   lockWatchdogMs?: number | undefined;

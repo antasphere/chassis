@@ -159,6 +159,16 @@ async function withInstallLock(
   }
 }
 
+/** How the job runtime reaches the database beside its pool. */
+export interface CreateJobsRuntime {
+  /**
+   * The address of the install's session advisory lock (`DATABASE_DIRECT_URL`
+   * when set, PRDCT-6525). pg-boss itself keeps `DATABASE_URL`. Default:
+   * `DATABASE_URL`.
+   */
+  lockUrl?: string;
+}
+
 export interface Jobs {
   boss: PgBoss;
   /** One-off timers on the tool's declared queues (`./timers.ts`). */
@@ -172,6 +182,7 @@ export async function createJobs(
   env: Pick<
     Env,
     | 'DATABASE_URL'
+    | 'JOBS_POOL_MAX'
     | 'SERVICE_ROLE'
     | 'AUDIT_RETENTION_DAYS'
     | 'ORPHAN_USER_RETENTION_HOURS'
@@ -189,8 +200,10 @@ export async function createJobs(
   /** The tool's own jobs, installed and polled between the chassis ones. */
   toolJobs: readonly JobDeclaration[] = [],
   /** The usage queue's retry budget and the hold before a re-drive (a test shrinks both). */
-  usageRetry: UsageRetry = DEFAULT_USAGE_RETRY
+  usageRetry: UsageRetry = DEFAULT_USAGE_RETRY,
+  runtime: CreateJobsRuntime = {}
 ): Promise<Jobs> {
+  const lockUrl = runtime.lockUrl ?? env.DATABASE_URL;
   const isWorker = env.SERVICE_ROLE === 'all' || env.SERVICE_ROLE === 'worker';
   // registers: [] — boot attaches it to the app registry.
   const held = new Counter({
@@ -203,6 +216,9 @@ export async function createJobs(
   const boss = new PgBoss({
     connectionString: env.DATABASE_URL,
     schema: PGBOSS_SCHEMA,
+    // pg-boss's own pool (`JOBS_POOL_MAX`, PRDCT-6525); ten is pg's default,
+    // the size every 2.1 instance ran with.
+    max: env.JOBS_POOL_MAX,
     // Completed jobs archive after an hour and the archive is dropped after a
     // week — the pgboss tables stay bounded on a busy instance.
     archiveCompletedAfterSeconds: 3600,
@@ -221,7 +237,7 @@ export async function createJobs(
     // of deadlocking in pgboss.create_queue. Handler registration below runs
     // AFTER release: work() is an in-process poller, no DDL, and steady-state
     // must never hold the lock.
-    await withInstallLock(env.DATABASE_URL, logger, async () => {
+    await withInstallLock(lockUrl, logger, async () => {
       await boss.start();
       // The held queue first, then the usage queue pointed at it as its dead
       // letter — ON THE QUEUE, never on a send: an api-role replica sends

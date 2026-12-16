@@ -38,6 +38,13 @@ export interface CreateDbOptions {
    * drops the client when it is released.
    */
   onCheckedOutError?: (err: Error) => void;
+  /**
+   * How many connections the pool may hold (default 10, the value every 2.1
+   * instance ran with). A host that multiplies instances (function hosting)
+   * lowers it so the instances together stay under the server's
+   * `max_connections` (`DATABASE_POOL_MAX`, PRDCT-6525).
+   */
+  max?: number;
 }
 
 export function createDb(
@@ -52,7 +59,7 @@ export function createDb(
   // setting — set it server-side instead (documented in deployment-profiles).
   const pool = new pg.Pool({
     connectionString,
-    max: 10,
+    max: options.max ?? 10,
     connectionTimeoutMillis: 10_000,
     statement_timeout: 30_000,
     idle_in_transaction_session_timeout: 30_000

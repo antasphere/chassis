@@ -108,9 +108,23 @@ export async function bootPlatform<
   const state = createRuntimeState();
 
   logger.info({ serviceRole: env.SERVICE_ROLE, nodeEnv: env.NODE_ENV }, 'booting');
+  // The address of whatever holds ONE server session (PRDCT-6525): the
+  // session advisory locks (migrations, the job install, last-owner, hub
+  // grant, connections). A transaction-mode pooler hands each transaction to
+  // any server connection, so a session lock taken through it guards
+  // nothing; DATABASE_DIRECT_URL goes around the pooler. Unset: the one
+  // address serves both, as in 2.1.
+  const lockUrl = env.DATABASE_DIRECT_URL ?? env.DATABASE_URL;
 
   state.reason = 'connecting to database';
-  const db = tool.db(env.DATABASE_URL);
+  const db = tool.db(env.DATABASE_URL, { poolMax: env.DATABASE_POOL_MAX });
+  // A tool's `db` written for 2.1 ignores the second argument: the size is
+  // set on the built pool, which pg-pool reads at every checkout (`_isFull`,
+  // pg-pool 3.14.0 index.js:120). Only when the variable is SET: a tool that
+  // sizes its own pool and sets nothing keeps the size it chose.
+  if (isSet(source.DATABASE_POOL_MAX) && db.pool.options.max !== env.DATABASE_POOL_MAX) {
+    db.pool.options.max = env.DATABASE_POOL_MAX;
+  }
   // createDb already survives an idle connection ended by the server (a
   // Postgres restart); this listener is only what makes it visible in the log.
   db.pool.on('error', (err) =>
@@ -148,7 +162,7 @@ export async function bootPlatform<
   // count-based status called it "current". Refuse readiness instead: the
   // schema is ahead of the code, and the newer version's share links and
   // rows are exactly what the older code would corrupt.
-  const preStatus = await migrationStatus({ connectionString: env.DATABASE_URL, migrationsFolder });
+  const preStatus = await migrationStatus({ connectionString: lockUrl, migrationsFolder });
   if (preStatus.downgrade) {
     migrationsPending = true;
     state.reason =
@@ -159,7 +173,7 @@ export async function bootPlatform<
   } else if (env.AUTO_MIGRATE) {
     state.reason = 'applying migrations';
     await runMigrations({
-      connectionString: env.DATABASE_URL,
+      connectionString: lockUrl,
       migrationsFolder,
       log: (msg) => logger.info({ scope: 'migrate' }, msg)
     });
@@ -347,7 +361,7 @@ export async function bootPlatform<
   // feeds the dedicated advisory-lock clients that serialize last-owner
   // removals (the migration-lock pattern).
   const erasureLog = new ErasureLog(env.DATA_DIR, logger, authSecret);
-  const accountDeletion = new AccountDeletionService(db.db, audit, logger, env.DATABASE_URL, erasureLog);
+  const accountDeletion = new AccountDeletionService(db.db, audit, logger, lockUrl, erasureLog);
 
   // The event bus exists before auth so identity-layer hooks can publish:
   // `user.created` fires from Better Auth's databaseHooks.user.create.after,
@@ -632,7 +646,7 @@ export async function bootPlatform<
         tokenResource: hubTokenResource,
         key: async () =>
           ((await auth.$context) as unknown as { secretConfig?: string }).secretConfig ?? authSecret,
-        connectionString: env.DATABASE_URL,
+        connectionString: lockUrl,
         logger,
         dials: {
           accessSkewMs: hubDials.accessSkewMs,
@@ -786,7 +800,7 @@ export async function bootPlatform<
     getTool: () => domainRef.current,
     instanceName: tool.identity.displayName,
     sibling: siblingConnector,
-    connectionString: env.DATABASE_URL
+    connectionString: lockUrl
   });
   const jobs = await createJobs(
     env,
@@ -801,7 +815,8 @@ export async function bootPlatform<
       ...connectionJobs(connections, logger, env.WEBHOOK_DELIVERY_RETENTION_DAYS),
       ...(tool.jobs?.({ env, db: db.db, logger, getTool: () => domainRef.current }) ?? [])
     ],
-    usageRetry
+    usageRetry,
+    { lockUrl }
   );
   webhooks.attach(jobs.boss);
   webhooks.bindBus(events.chassisView());
@@ -1147,4 +1162,9 @@ export async function bootPlatform<
     docsSource,
     tool: domain
   };
+}
+
+/** A variable present in the source with a non-blank value (the env schema reads a blank one as unset). */
+function isSet(value: string | undefined): boolean {
+  return value !== undefined && value.trim() !== '';
 }
