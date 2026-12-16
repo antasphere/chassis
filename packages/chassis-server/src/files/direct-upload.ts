@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { FileRow } from '@antasphere/chassis-db';
+import { sql } from 'drizzle-orm';
+import type { Db, FileRow } from '@antasphere/chassis-db';
+import { RUNTIME_SCHEMA, RUNTIME_TABLES_LOCK_KEY } from '../jobs/run-due.js';
 import type { Logger } from '../logger.js';
 import type { DirectUploadStorage, StorageDriver } from '../storage/driver.js';
 import type { DirectUploadClaims, DirectUploadTokens } from './direct-upload-token.js';
@@ -22,6 +24,75 @@ export class DirectUploadError extends Error {
     super(message);
     this.name = 'DirectUploadError';
   }
+}
+
+/**
+ * The record that makes a completion token good for ONE recorded upload: the
+ * presigned PUT stays usable for its fifteen minutes, so without it a second
+ * PUT of the same bytes and a second completion would record (and meter) the
+ * upload again. `claim` answers false when the upload was already claimed;
+ * `release` gives the claim back after a completion that recorded nothing.
+ */
+export interface DirectUploadCompletions {
+  claim(stagingKey: string, expiresAtMs: number): Promise<boolean>;
+  release(stagingKey: string): Promise<void>;
+}
+
+/** The completions' table, beside the cron record in the runtime schema. */
+export const DIRECT_UPLOAD_COMPLETIONS_TABLE = 'direct_upload_completions';
+
+/**
+ * Create the completions' table when absent. Read first (an app role that may
+ * not create passes once the release made it), then created under the
+ * runtime tables' lock.
+ */
+export async function ensureDirectUploadCompletionsTable(db: Db): Promise<void> {
+  const present = await db.execute<{ present: boolean }>(
+    sql.raw(
+      `SELECT to_regclass('${RUNTIME_SCHEMA}.${DIRECT_UPLOAD_COMPLETIONS_TABLE}') IS NOT NULL AS present`
+    )
+  );
+  if (present.rows[0]?.present) return;
+  await db.transaction(async (tx) => {
+    await tx.execute(sql.raw(`SELECT pg_advisory_xact_lock(${RUNTIME_TABLES_LOCK_KEY})`));
+    await tx.execute(sql.raw(`CREATE SCHEMA IF NOT EXISTS ${RUNTIME_SCHEMA}`));
+    await tx.execute(
+      sql.raw(
+        `CREATE TABLE IF NOT EXISTS ${RUNTIME_SCHEMA}.${DIRECT_UPLOAD_COMPLETIONS_TABLE} (staging_key text PRIMARY KEY, expires_at timestamptz NOT NULL)`
+      )
+    );
+  });
+}
+
+/**
+ * The completions on Postgres. A claim also removes the claims whose token
+ * has expired: such a token is refused before it is claimed, so its row
+ * guards nothing any more.
+ */
+export function pgDirectUploadCompletions(db: Db): DirectUploadCompletions {
+  const table = sql.raw(`${RUNTIME_SCHEMA}.${DIRECT_UPLOAD_COMPLETIONS_TABLE}`);
+  let ready: Promise<void> | null = null;
+  const ensure = () =>
+    (ready ??= ensureDirectUploadCompletionsTable(db).catch((err: unknown) => {
+      ready = null;
+      throw err;
+    }));
+  return {
+    async claim(stagingKey, expiresAtMs) {
+      await ensure();
+      await db.execute(sql`DELETE FROM ${table} WHERE expires_at < now()`);
+      const res = await db.execute(
+        sql`INSERT INTO ${table} (staging_key, expires_at)
+            VALUES (${stagingKey}, to_timestamp(${expiresAtMs}::double precision / 1000))
+            ON CONFLICT (staging_key) DO NOTHING RETURNING staging_key`
+      );
+      return res.rows.length === 1;
+    },
+    async release(stagingKey) {
+      await ensure();
+      await db.execute(sql`DELETE FROM ${table} WHERE staging_key = ${stagingKey}`);
+    }
+  };
 }
 
 export interface DirectUploadStarted {
@@ -53,6 +124,7 @@ export class DirectUploadService {
     private readonly files: FileService,
     private readonly storage: StorageDriver & DirectUploadStorage,
     private readonly tokens: DirectUploadTokens,
+    private readonly completions: DirectUploadCompletions,
     private readonly logger: Logger,
     private readonly now: () => number = Date.now
   ) {}
@@ -91,9 +163,11 @@ export class DirectUploadService {
 
   /**
    * Verify the token (signature, expiry, the same person in the same
-   * workspace), then the object (size; the SHA-256 the store kept, or the
-   * bytes re-read and hashed when it kept none), then record it. The staging
-   * object is removed in every outcome once it was found.
+   * workspace), claim it (one recorded upload per token), then the object
+   * (size; the SHA-256 the store kept, or the bytes re-read and hashed when
+   * it kept none), then record it. The staging object is removed in every
+   * outcome once it was found; the claim is given back when nothing was
+   * recorded, so a client may PUT again and complete.
    */
   async complete(opts: {
     token: string;
@@ -116,6 +190,28 @@ export class DirectUploadService {
       );
     }
 
+    if (!(await this.completions.claim(claims.stagingKey, claims.exp))) {
+      throw new DirectUploadError('invalid_token', 'This upload was already completed');
+    }
+    let recorded = false;
+    try {
+      return await this.verifyAndRecord(claims).then((result) => {
+        recorded = true;
+        return result;
+      });
+    } finally {
+      if (!recorded) {
+        await this.completions.release(claims.stagingKey).catch((err: unknown) => {
+          // The claim stays: the token cannot be completed again (fails closed).
+          this.logger.error({ err, key: claims.stagingKey }, 'direct upload: could not release the claim');
+        });
+      }
+    }
+  }
+
+  private async verifyAndRecord(
+    claims: DirectUploadClaims
+  ): Promise<{ file: FileRow; deduplicated: boolean; claims: DirectUploadClaims }> {
     const head = await this.storage.headChecksum(claims.stagingKey);
     if (!head) {
       throw new DirectUploadError('upload_incomplete', 'Nothing was uploaded for this token');

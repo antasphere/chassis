@@ -35,7 +35,7 @@ import { preflightSigningKey } from './identity/index.js';
 import { mcpRoutes } from './mcp/index.js';
 import { wellKnownRoutes } from './routes/index.js';
 import { instanceSettings, user as userTable, workspaceMembers, workspaces } from '@antasphere/chassis-db';
-import { FileService } from './files/index.js';
+import { ensureDirectUploadCompletionsTable, FileService } from './files/index.js';
 import {
   createJobs,
   DEFAULT_USAGE_RETRY,
@@ -1442,6 +1442,10 @@ export async function releasePlatform<
     // Postgres (RATE_LIMIT_STORE=postgres): created here, before traffic, so
     // no cold start has to.
     if (rateLimitStoreOf(env) === 'postgres') await ensureRateLimitTable(db.pool);
+    // The direct uploads' completion record (one recorded upload per token),
+    // when the switch is on: made here so an app role that may not create
+    // finds it.
+    if (env.FILES_DIRECT_UPLOAD) await ensureDirectUploadCompletionsTable(db.db);
 
     const report: ReleaseReport = {
       migrations: { applied: pendingCount(before) - pendingCount(after), onDisk: after.onDisk },

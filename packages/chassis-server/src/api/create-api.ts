@@ -100,7 +100,7 @@ import { registerFileRoutes } from './index.js';
 import { registerExportRoutes } from './index.js';
 import type { AccountDeletionService } from '../accounts/index.js';
 import type { FileService } from '../files/index.js';
-import { createDirectUploadTokens, DirectUploadService } from '../files/index.js';
+import { createDirectUploadTokens, DirectUploadService, pgDirectUploadCompletions } from '../files/index.js';
 import { supportsDirectUpload, type StorageDriver } from '../storage/index.js';
 
 /** Inline error body matching the wire shape; keeps openapi handlers typed. */
@@ -1477,6 +1477,7 @@ export function createApiApp<
             deps.fileService,
             deps.storage,
             createDirectUploadTokens(deps.authSecret),
+            pgDirectUploadCompletions(deps.db),
             logger
           )
         : undefined

@@ -291,6 +291,95 @@ describe('direct uploads through MinIO', () => {
       sha256: 'a'.repeat(64)
     });
     expect(res.status).toBe(413);
+    // The streamed route's gate answers, judging the announced size as its
+    // Content-Length: the plan limit is the upload's, whichever way it comes
+    // (api/direct-upload-gates.ts). The handler's own cap would say
+    // file_too_large.
+    expect(((await readJson(res)) as { error: { code: string } }).error.code).toBe('entitlement_denied');
     expect(await staging()).toEqual([]);
+  });
+
+  it('one token records one upload: a second PUT of the same bytes and a second completion are refused', async () => {
+    const bytes = Buffer.from('One token, one recorded upload, however many PUTs.');
+    const started = await start('once.txt', bytes);
+    expect((await put(started, bytes)).status).toBe(200);
+    const first = await complete(started.token);
+    expect(first.status).toBe(201);
+    const { file } = (await readJson(first)) as { file: { id: string } };
+
+    // The presigned PUT stays good for its fifteen minutes.
+    expect((await put(started, bytes)).status).toBe(200);
+    const second = await complete(started.token);
+    expect(second.status).toBe(400);
+    expect(((await readJson(second)) as { error: { code: string } }).error.code).toBe('invalid_token');
+
+    const audit = await app.db.pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM audit_log WHERE action = 'file.upload' AND resource_id = $1`,
+      [file.id]
+    );
+    expect(audit.rows[0]!.n).toBe(1);
+    // A refused replay leaves what the second PUT staged to the bucket's
+    // lifecycle rule on uploads/: removing it here could pull the object from
+    // under a first completion still running on another instance.
+    const left = await staging();
+    expect(left).toHaveLength(1);
+    await createStorageDriver(app.env).delete(left[0]!);
+  });
+});
+
+describe('the switch', () => {
+  it('off on an S3 instance: both routes answer 404 direct_upload_unavailable', async () => {
+    const off = await createTestApp(await createDatabase(pg, 'files_direct_off'), {
+      ...Object.fromEntries(
+        [
+          'STORAGE_DRIVER',
+          'S3_BUCKET',
+          'S3_REGION',
+          'S3_ENDPOINT',
+          'S3_ACCESS_KEY_ID',
+          'S3_SECRET_ACCESS_KEY',
+          'S3_FORCE_PATH_STYLE'
+        ].map((k) => [k, String(app.env[k as keyof typeof app.env])])
+      ),
+      MAX_FILE_SIZE_MB: '1'
+    });
+    try {
+      const setup = await off.app.request('/api/v1/setup', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ setupToken: SETUP_TOKEN, instanceName: 'Off', owner: OWNER })
+      });
+      expect(setup.status).toBe(201);
+      const offCookie = extractCookie(
+        await off.app.request('/api/v1/auth/sign-in/email', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ email: OWNER.email, password: OWNER.password })
+        })
+      );
+      const call = (path: string, body: unknown) =>
+        off.app.request(`/api/v1${path}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: offCookie },
+          body: JSON.stringify(body)
+        });
+      const bytes = Buffer.from('switch off');
+      for (const res of [
+        await call('/files/direct-uploads', {
+          originalName: 'off.txt',
+          contentType: 'text/plain',
+          sizeBytes: bytes.length,
+          sha256: sha256(bytes)
+        }),
+        await call('/files/direct-uploads/complete', { token: 'x.y' })
+      ]) {
+        expect(res.status).toBe(404);
+        expect(((await readJson(res)) as { error: { code: string } }).error.code).toBe(
+          'direct_upload_unavailable'
+        );
+      }
+    } finally {
+      await off.stop();
+    }
   });
 });

@@ -29,7 +29,9 @@ describe('which store the rate limits count in', () => {
     expect(rateLimitStoreOf({ REDIS_URL: 'redis://127.0.0.1:6379', RATE_LIMIT_STORE: 'postgres' })).toBe(
       'postgres'
     );
-    expect(rateLimitStoreOf({ REDIS_URL: 'redis://127.0.0.1:6379', RATE_LIMIT_STORE: 'memory' })).toBe('memory');
+    expect(rateLimitStoreOf({ REDIS_URL: 'redis://127.0.0.1:6379', RATE_LIMIT_STORE: 'memory' })).toBe(
+      'memory'
+    );
   });
 });
 

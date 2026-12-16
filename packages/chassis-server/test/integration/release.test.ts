@@ -159,6 +159,31 @@ describe.skipIf(!host.release)('the release step (PRDCT-6525)', () => {
     expect(await regclass(counted)).toBe('chassis_runtime.rate_limits');
   });
 
+  it("creates the direct uploads' completion record when the switch is on, and only then", async () => {
+    const regclass = async (url: string) =>
+      (
+        await query<{ t: string | null }>(
+          url,
+          `SELECT to_regclass('chassis_runtime.direct_upload_completions')::text AS t`
+        )
+      )[0]!.t;
+    const plain = await createDatabase(container, 'release_no_direct_table');
+    await release(plain);
+    expect(await regclass(plain)).toBeNull();
+    const direct = await createDatabase(container, 'release_direct_table');
+    // The switch needs the S3 driver; the release itself never reaches the bucket.
+    await release(direct, {
+      FILES_DIRECT_UPLOAD: 'true',
+      STORAGE_DRIVER: 's3',
+      S3_BUCKET: 'release-test',
+      S3_REGION: 'us-east-1',
+      S3_ENDPOINT: 'http://127.0.0.1:9',
+      S3_ACCESS_KEY_ID: 'release-test',
+      S3_SECRET_ACCESS_KEY: 'release-test'
+    });
+    expect(await regclass(direct)).toBe('chassis_runtime.direct_upload_completions');
+  });
+
   it('refuses a database AHEAD of the image: the deploy stops', async () => {
     const url = await createDatabase(container, 'release_ahead');
     await release(url);

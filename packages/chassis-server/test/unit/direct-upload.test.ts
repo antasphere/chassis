@@ -12,6 +12,7 @@ import {
   DirectUploadService,
   FileTooLargeError,
   type DirectUploadClaims,
+  type DirectUploadCompletions,
   type FileService
 } from '@antasphere/chassis-server/files';
 import type { PlatformRegistry } from '@antasphere/chassis-server/platform';
@@ -120,7 +121,22 @@ function fakeBucket(): FakeBucket {
   };
 }
 
+/** The completions record in memory: the Postgres one's contract. */
+function memoryCompletions(): DirectUploadCompletions & { held: Map<string, number> } {
+  const held = new Map<string, number>();
+  return {
+    held,
+    claim: async (key, exp) => {
+      if (held.has(key)) return false;
+      held.set(key, exp);
+      return true;
+    },
+    release: async (key) => void held.delete(key)
+  };
+}
+
 function service(bucket: FakeBucket, now = 1_000_000) {
+  const completions = memoryCompletions();
   const recorded: unknown[] = [];
   const files = {
     recordDirect: async (opts: unknown) => {
@@ -130,8 +146,9 @@ function service(bucket: FakeBucket, now = 1_000_000) {
   } as unknown as FileService;
   const tokens = createDirectUploadTokens(SECRET, () => now);
   return {
-    svc: new DirectUploadService(files, bucket.storage, tokens, silent, () => now),
+    svc: new DirectUploadService(files, bucket.storage, tokens, completions, silent, () => now),
     tokens,
+    completions,
     recorded
   };
 }
@@ -263,6 +280,46 @@ describe('DirectUploadService', () => {
       }
     ]);
     expect(bucket.deleted).toEqual([stagingKey]);
+  });
+});
+
+describe('one recorded upload per token', () => {
+  it('a second completion of a recorded upload is refused, even after a second PUT of the same bytes', async () => {
+    const bucket = fakeBucket();
+    const { svc, recorded } = service(bucket);
+    const { token } = await svc.start(START);
+    await svc.complete({ token, workspaceId: WORKSPACE, userId: 'u1' });
+    // The presigned PUT is good for fifteen minutes: the object is back.
+    bucket.setHead({ sizeBytes: BYTES.length, sha256Base64: SHA_B64 });
+    expect(await refusal(svc.complete({ token, workspaceId: WORKSPACE, userId: 'u1' }))).toBe(
+      'invalid_token'
+    );
+    expect(recorded).toHaveLength(1);
+  });
+
+  it('a completion that recorded nothing gives the claim back: the client may PUT and complete again', async () => {
+    const bucket = fakeBucket();
+    bucket.setHead(null);
+    const { svc, recorded, completions } = service(bucket);
+    const { token } = await svc.start(START);
+    expect(await refusal(svc.complete({ token, workspaceId: WORKSPACE, userId: 'u1' }))).toBe(
+      'upload_incomplete'
+    );
+    expect(completions.held.size).toBe(0);
+    bucket.setHead({ sizeBytes: BYTES.length, sha256Base64: SHA_B64 });
+    await svc.complete({ token, workspaceId: WORKSPACE, userId: 'u1' });
+    expect(recorded).toHaveLength(1);
+    expect(completions.held.size).toBe(1);
+  });
+
+  it('a token refused before the claim (another person) claims nothing', async () => {
+    const bucket = fakeBucket();
+    const { svc, completions } = service(bucket);
+    const { token } = await svc.start(START);
+    expect(await refusal(svc.complete({ token, workspaceId: WORKSPACE, userId: 'u2' }))).toBe(
+      'invalid_token'
+    );
+    expect(completions.held.size).toBe(0);
   });
 });
 

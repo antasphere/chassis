@@ -46,7 +46,9 @@ afterAll(async () => {
 
 describe('the runtime tables on a role that may not create', () => {
   it('the role cannot create a schema (the premise)', async () => {
-    await expect(app.query(`CREATE SCHEMA IF NOT EXISTS chassis_runtime`)).rejects.toThrow(/permission denied/);
+    await expect(app.query(`CREATE SCHEMA IF NOT EXISTS chassis_runtime`)).rejects.toThrow(
+      /permission denied/
+    );
   });
 
   it('ensureRuntimeTables passes once the release made the tables', async () => {
