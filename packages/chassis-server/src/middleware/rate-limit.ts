@@ -12,6 +12,7 @@ import type { EntitlementService, Principal } from '@antasphere/chassis-contract
 import type { Env } from '../env.js';
 import type { Logger } from '../logger.js';
 import { readRequestBodyOnce } from './body-once.js';
+import { RUNTIME_TABLES_LOCK_KEY } from '../jobs/run-due.js';
 
 /**
  * Auth-surface rate limits (ours, not Better Auth's built-in): login, OTP
@@ -123,10 +124,15 @@ export async function ensureRateLimitTable(pool: Pick<pg.Pool, 'query'>): Promis
   const tolerateRace = (err: unknown) => {
     if ((err as { code?: string } | null)?.code !== '23505') throw err;
   };
-  await pool.query(`CREATE SCHEMA IF NOT EXISTS "${RATE_LIMIT_SCHEMA}"`).catch(tolerateRace);
+  // ONE simple-protocol query is one implicit transaction: the advisory lock
+  // the job runtime's tables take (`RUNTIME_TABLES_LOCK_KEY`) is held to its
+  // end, so this creation and `ensureRuntimeTables` never race on the shared
+  // schema `chassis_runtime`, whichever instance runs first.
   await pool
     .query(
-      `CREATE TABLE IF NOT EXISTS "${RATE_LIMIT_SCHEMA}"."${RATE_LIMIT_TABLE}" (
+      `SELECT pg_advisory_xact_lock(${RUNTIME_TABLES_LOCK_KEY});
+    CREATE SCHEMA IF NOT EXISTS "${RATE_LIMIT_SCHEMA}";
+    CREATE TABLE IF NOT EXISTS "${RATE_LIMIT_SCHEMA}"."${RATE_LIMIT_TABLE}" (
       key varchar(255) PRIMARY KEY,
       points integer NOT NULL DEFAULT 0,
       expire bigint

@@ -31,6 +31,8 @@ export const REDACT_PATHS = [
   '*.apiKey',
   '*.api_key',
   'DATABASE_URL',
+  // The direct address carries the same credentials (PRDCT-6525).
+  'DATABASE_DIRECT_URL',
   'AUTH_SECRET',
   'API_KEY_PEPPERS',
   'SETUP_TOKEN',

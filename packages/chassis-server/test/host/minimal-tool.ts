@@ -80,7 +80,7 @@ export const minimalTool: ToolDefinition<NoEnv, ThingsDomain> = {
     findMigrationsDir: () => MIGRATIONS_FIXTURE,
     publicDir: join(here, 'no-dashboard-build')
   },
-  db: (url) => createDb(url, schema),
+  db: (url, options) => createDb(url, schema, options?.poolMax !== undefined ? { max: options.poolMax } : {}),
   scopes: {
     oauth: [
       'openid',

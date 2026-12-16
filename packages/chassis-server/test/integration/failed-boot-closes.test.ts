@@ -1,0 +1,59 @@
+import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import pg from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createDatabase, createTestApp, startPostgres } from './helpers.js';
+
+/**
+ * A boot that fails after it opened connections closes them before it
+ * throws (PRDCT-6532). A function host retries a failed cold start at the
+ * next request; before 2.2.0 every retry left one more pool (the app's and
+ * pg-boss's) open on the server, until the database refused connections.
+ *
+ * The case: an `api` boot on a database the job runtime was never installed
+ * on. Its migrations apply, then pg-boss refuses ("pg-boss is not installed")
+ * after the app pool and pg-boss's own pool were opened.
+ */
+
+let container: StartedPostgreSqlContainer;
+
+beforeAll(async () => {
+  container = await startPostgres();
+}, 180_000);
+
+afterAll(async () => {
+  await container?.stop();
+});
+
+/** The sessions open on the database, the probe's own excepted, once the server's view settles. */
+async function openSessions(url: string): Promise<string[]> {
+  // pool.end() answers before the sockets are gone: give the server a moment,
+  // two seconds at most, well under pg-pool's ten-second idle timeout, which
+  // would close a forgotten pool's idle connections on its own and hide a leak.
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    const client = new pg.Client({ connectionString: url });
+    await client.connect();
+    let names: string[];
+    try {
+      const { rows } = await client.query<{ application_name: string }>(
+        `SELECT application_name FROM pg_stat_activity
+          WHERE datname = current_database() AND pid <> pg_backend_pid()`
+      );
+      names = rows.map((r) => r.application_name);
+    } finally {
+      await client.end();
+    }
+    if (names.length === 0 || Date.now() > deadline) return names;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+describe('a boot that fails closes what it opened (PRDCT-6532)', () => {
+  it('an api boot refused by pg-boss leaves no session open, however many times it is retried', async () => {
+    const url = await createDatabase(container, 'failed_boot_closes');
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await expect(createTestApp(url, { SERVICE_ROLE: 'api' })).rejects.toThrow(/pg-boss is not installed/);
+    }
+    expect(await openSessions(url)).toEqual([]);
+  });
+});
