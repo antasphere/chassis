@@ -15,18 +15,18 @@ A tool that upgrades to 2.2.0 and sets none of the variables below behaves exact
 
 ## 2. The variables
 
-| Variable              | Values (default first)               | What it does                                                                                                                                                                                                                                                                              | Status   |
-| --------------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
-| `DATABASE_DIRECT_URL` | unset, or a Postgres URL             | The direct (unpooled) address for what holds one server session: the session advisory locks (migrations, the job install, last-owner, hub grant, connections) and the release step. `DATABASE_URL` stays the pooled one the app and the job runtime use. Unset = `DATABASE_URL` for both. | fixed    |
-| `DATABASE_POOL_MAX`   | `10`, 1 to 500                       | Connections the app's pool may hold per instance.                                                                                                                                                                                                                                         | fixed    |
-| `JOBS_POOL_MAX`       | `10`, 1 to 500                       | Connections the job runtime's own pool (pg-boss) may hold per instance.                                                                                                                                                                                                                   | fixed    |
-| `DEPLOYMENT_PROFILE`  | unset, `functions`                   | `functions` refuses the boot, naming every gap, unless: `SERVICE_ROLE=api`, `AUTO_MIGRATE=false`, `AUTH_SECRET` set, `SETUP_TOKEN` set, `STORAGE_DRIVER=s3`, `ERASURE_LOG_STORE=storage`, and rate limits shared (`RATE_LIMIT_STORE=postgres`, or Redis).                                 | fixed    |
-| `UNCAUGHT_EXCEPTION`  | `close`, `exit`                      | `exit`: an exception nothing caught is logged and the process ends (the host starts a fresh instance) instead of the instance answering 503 until restarted.                                                                                                                              | fixed    |
-| `WORKSPACE_MODE`      | `multi`, `single`                    | `single`: one workspace, see section 5. Refused with `EDITION=cloud` in 2.2.0 (ruled, section 7).                                                                                                                                                                                         | building |
-| `RATE_LIMIT_STORE`    | unset, `memory`, `redis`, `postgres` | Unset = 2.1's rule (Redis when `REDIS_URL` is set, else memory). `postgres`: counters shared between instances in the app's database, no Redis.                                                                                                                                           | building |
-| `ERASURE_LOG_STORE`   | `data-dir`, `storage`                | `storage`: the erasure record goes to the storage driver's bucket instead of `DATA_DIR/erasures.jsonl` (a legacy file is still read when present).                                                                                                                                        | building |
-| `FILES_DIRECT_UPLOAD` | `false`, `true`                      | Presigned direct-to-bucket uploads beside the streamed one. Needs `STORAGE_DRIVER=s3`. Section 6.                                                                                                                                                                                         | building |
-| `HUB_FLEET_READ`      | `boot`, `lazy`                       | Cloud edition only: `lazy` starts the hub fleet read without waiting for it, so a cold start does not wait on the hub.                                                                                                                                                                    | building |
+| Variable              | Values (default first)               | What it does                                                                                                                                                                                                                                                                              | Status |
+| --------------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
+| `DATABASE_DIRECT_URL` | unset, or a Postgres URL             | The direct (unpooled) address for what holds one server session: the session advisory locks (migrations, the job install, last-owner, hub grant, connections) and the release step. `DATABASE_URL` stays the pooled one the app and the job runtime use. Unset = `DATABASE_URL` for both. | fixed  |
+| `DATABASE_POOL_MAX`   | `10`, 1 to 500                       | Connections the app's pool may hold per instance.                                                                                                                                                                                                                                         | fixed  |
+| `JOBS_POOL_MAX`       | `10`, 1 to 500                       | Connections the job runtime's own pool (pg-boss) may hold per instance.                                                                                                                                                                                                                   | fixed  |
+| `DEPLOYMENT_PROFILE`  | unset, `functions`                   | `functions` refuses the boot, naming every gap, unless: `SERVICE_ROLE=api`, `AUTO_MIGRATE=false`, `AUTH_SECRET` set, `SETUP_TOKEN` set, `STORAGE_DRIVER=s3`, `ERASURE_LOG_STORE=storage`, and rate limits shared (`RATE_LIMIT_STORE=postgres`, or Redis).                                 | fixed  |
+| `UNCAUGHT_EXCEPTION`  | `close`, `exit`                      | `exit`: an exception nothing caught is logged and the process ends (the host starts a fresh instance) instead of the instance answering 503 until restarted.                                                                                                                              | fixed  |
+| `WORKSPACE_MODE`      | `multi`, `single`                    | `single`: one workspace, see section 5. Refused with `EDITION=cloud` in 2.2.0 (ruled, section 7).                                                                                                                                                                                         | fixed  |
+| `RATE_LIMIT_STORE`    | unset, `memory`, `redis`, `postgres` | Unset = 2.1's rule (Redis when `REDIS_URL` is set, else memory). `postgres`: counters shared between instances in the app's database, no Redis.                                                                                                                                           | fixed  |
+| `ERASURE_LOG_STORE`   | `data-dir`, `storage`                | `storage`: the erasure record goes to the storage driver's bucket instead of `DATA_DIR/erasures.jsonl` (a legacy file is still read when present).                                                                                                                                        | fixed  |
+| `FILES_DIRECT_UPLOAD` | `false`, `true`                      | Presigned direct-to-bucket uploads beside the streamed one. Needs `STORAGE_DRIVER=s3`. Section 6.                                                                                                                                                                                         | fixed  |
+| `HUB_FLEET_READ`      | `boot`, `lazy`                       | Cloud edition only: `lazy` starts the hub fleet read without waiting for it, so a cold start does not wait on the hub.                                                                                                                                                                    | fixed  |
 
 Unchanged variables the profile needs set (the trial's list): `SERVICE_ROLE=api`,
 `AUTO_MIGRATE=false`, `AUTH_SECRET`, `SETUP_TOKEN`, `STORAGE_DRIVER=s3` with the `S3_*` keys,
@@ -46,7 +46,9 @@ export const release = (source?: NodeJS.ProcessEnv, overrides?: BootOverrides) =
   platform.release(source, overrides);
 ```
 
-**The request function** (one boot per instance, memoised; a failed boot is not cached):
+**The request function** (one boot per instance, memoised; a failed boot is not cached, and from
+2.2.0 a failed boot closes every pool and connection it had opened before it throws, PRDCT-6532,
+building, so retrying on the next request leaks nothing):
 
 ```ts
 let booted: Promise<BootResult> | null = null;
@@ -124,7 +126,7 @@ step (and by `runDue` if absent): `chassis_runtime.cron_runs` (the last run of e
 `RATE_LIMIT_STORE=postgres`, `chassis_runtime.rate_limits`. A tool's drizzle migrations never see
 them; a tool that does not use the profile never gets them.
 
-## 5. One-workspace mode (`WORKSPACE_MODE=single`, building)
+## 5. One-workspace mode (`WORKSPACE_MODE=single`, fixed)
 
 Server side:
 
@@ -138,7 +140,7 @@ Server side:
 - A boot in `single` mode on an instance that already holds more than one workspace is refused,
   naming the count. Back to `multi` at any time: nothing to undo.
 
-## 6. Direct uploads (`FILES_DIRECT_UPLOAD=true`, building; shapes may still move)
+## 6. Direct uploads (`FILES_DIRECT_UPLOAD=true`, fixed)
 
 1. `POST /api/v1/files/direct-uploads` with `{ originalName, contentType, sizeBytes, sha256 }`
    (the hex SHA-256 of the bytes): the same checks as the streamed upload (scope, size cap, the
@@ -150,14 +152,36 @@ Server side:
    content address, records the file and its uploader, and answers like the streamed upload
    (`{ file, deduplicated }`).
 
-The bucket needs a CORS rule allowing `PUT` from the dashboard's origin, and a lifecycle rule
-expiring the `uploads/` prefix after a day (abandoned uploads).
+With the switch off (or `STORAGE_DRIVER` not `s3`) both routes answer 404
+`direct_upload_unavailable`; the SDK has `uploadFileDirect(name, bytes, contentType)` (the three steps) and the two
+calls apart (`startDirectUpload`, `completeDirectUpload`).
+
+The URL and the token last 15 minutes. The bytes wait under `uploads/<workspace>/<id>` until the
+completion moves them; the staging object is deleted at the completion, success or not.
+
+The bucket needs:
+
+- a CORS rule allowing `PUT` from the dashboard's origin with the request headers `content-type`
+  and `x-amz-checksum-sha256` (the two signed headers a browser sends; `content-length` is set by
+  the browser itself);
+- a lifecycle rule expiring the `uploads/` prefix after a day (abandoned uploads).
+
+What the direct path cannot keep from the streamed one: the bytes are not scanned or counted by the
+server while they arrive (the bucket enforces the signed size and checksum instead, and the server
+re-checks both at the completion); one object is at most 5 GB (the bucket's single-copy limit at
+the move); the completion re-reads the whole object when the bucket kept no checksum (a store
+without checksums, such as an older MinIO).
 
 ## 7. Open
 
 - **One-workspace mode on the cloud edition** (`EDITION=cloud`, sign-in through the hub): RULED by
   Romain on 16 December 2026: refused in 2.2.0 (the hub decides who belongs to which workspace).
   Binding the one workspace to one hub organisation is a later task (PRDCT-6528).
+- **The Postgres rate-limit store through a transaction pooler**: `RATE_LIMIT_STORE=postgres`
+  uses the app pool (`DATABASE_URL`, the pooled address) and `rate-limiter-flexible`, which sends
+  named prepared statements. Neon's pooler (PgBouncer 1.21+ in transaction mode) supports them;
+  an older transaction pooler does not. Checked at the first real deploy. A key longer than 255
+  characters is refused by the table (the chassis' keys are far shorter).
 - **The pooled address's startup parameters**: the app pool sends `statement_timeout` and
   `idle_in_transaction_session_timeout` at connection; some transaction-mode poolers refuse unknown
   startup parameters. Not testable without the real host; checked at the first real deploy.
