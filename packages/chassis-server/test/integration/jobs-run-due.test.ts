@@ -170,13 +170,39 @@ describe('jobs.runDue on an api-role instance (PRDCT-6525)', () => {
     expect(await jobsIn(APIKEY_EXPIRY_QUEUE)).toBe(1);
   });
 
-  it('two calls at once fire a due cron once', async () => {
+  it('two calls at once fire a due cron once, even when both read the record before either claims it', async () => {
     await reschedule(IDEMPOTENCY_PURGE_QUEUE, await dailyCronDue(5), 2);
     const before = await jobsIn(IDEMPOTENCY_PURGE_QUEUE);
-    const reports = await Promise.all([
-      app.jobs.runDue({ budgetMs: 20_000 }),
-      app.jobs.runDue({ budgetMs: 20_000 })
-    ]);
+    // The suite holds the record table against writes (reads still pass):
+    // both calls read "never ran", compute the same due time and queue up on
+    // their claim. Released, the claim's condition is all that stands
+    // between them and a second run.
+    const blocker = await app.db.pool.connect();
+    let reports: Awaited<ReturnType<typeof app.jobs.runDue>>[];
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('LOCK TABLE chassis_runtime.cron_runs IN EXCLUSIVE MODE');
+      const calls = Promise.all([
+        app.jobs.runDue({ budgetMs: 20_000 }),
+        app.jobs.runDue({ budgetMs: 20_000 })
+      ]);
+      calls.catch(() => {});
+      const deadline = Date.now() + 15_000;
+      for (;;) {
+        const { rows } = await app.db.pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_locks
+            WHERE relation = 'chassis_runtime.cron_runs'::regclass AND NOT granted`
+        );
+        if (rows[0]!.n >= 2) break;
+        if (Date.now() > deadline) throw new Error('the two calls never both waited on their claim');
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      await blocker.query('COMMIT');
+      reports = await calls;
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => {});
+      blocker.release();
+    }
     const fired = reports.flatMap((r) => r.crons.filter((c) => c.queue === IDEMPOTENCY_PURGE_QUEUE));
     expect(fired).toHaveLength(1);
     expect((await jobsIn(IDEMPOTENCY_PURGE_QUEUE)) - before).toBe(1);
