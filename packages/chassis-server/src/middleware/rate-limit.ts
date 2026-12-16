@@ -159,7 +159,12 @@ export async function createRateLimiters<TBucket extends string = never>(
   env: Pick<Env, 'REDIS_URL'> & Partial<Pick<Env, 'CLI_CONNECT_IP_LIMIT_PER_15_MIN' | 'RATE_LIMIT_STORE'>>,
   logger: Logger,
   toolBuckets?: { [K in TBucket]: K extends keyof RateLimiters ? never : BucketDeclaration },
-  pool?: pg.Pool
+  pool?: pg.Pool,
+  /**
+   * Where the limiters' own connection is handed back to be closed when the
+   * boot that made it fails after it (the Redis client; PRDCT-6532).
+   */
+  opened?: Array<() => unknown>
 ): Promise<RateLimiters & Record<TBucket, RateLimiterAbstract>> {
   let make: (prefix: string, points: number, durationSec: number) => RateLimiterAbstract;
   const store = rateLimitStoreOf(env);
@@ -203,6 +208,7 @@ export async function createRateLimiters<TBucket extends string = never>(
     const { Redis } = await import('ioredis');
     const client = new Redis(env.REDIS_URL, { enableOfflineQueue: false });
     client.on('error', (err: Error) => logger.error({ err }, 'redis rate-limit store error'));
+    opened?.push(() => client.disconnect());
     make = (prefix, points, duration) =>
       new RateLimiterRedis({
         storeClient: client,

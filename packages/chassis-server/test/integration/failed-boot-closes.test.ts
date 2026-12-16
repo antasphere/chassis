@@ -1,7 +1,9 @@
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createDatabase, createTestApp, startPostgres } from './helpers.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { FakeHub } from '@antasphere/chassis-server/testing';
+import { HubGrantService } from '@antasphere/chassis-server/identity';
+import { createDatabase, createTestApp, host, startPostgres } from './helpers.js';
 
 /**
  * A boot that fails after it opened connections closes them before it
@@ -55,5 +57,44 @@ describe('a boot that fails closes what it opened (PRDCT-6532)', () => {
       await expect(createTestApp(url, { SERVICE_ROLE: 'api' })).rejects.toThrow(/pg-boss is not installed/);
     }
     expect(await openSessions(url)).toEqual([]);
+  });
+
+  it('a hub-signed boot refused after its grant sweep started stops the sweep, at every retry', async () => {
+    const hub = await FakeHub.start({ clientId: host.hubClientId });
+    const original = HubGrantService.prototype.startSweep;
+    const sweeps: Array<{ stopped: boolean }> = [];
+    const spy = vi.spyOn(HubGrantService.prototype, 'startSweep').mockImplementation(function (
+      this: HubGrantService,
+      ...args: Parameters<HubGrantService['startSweep']>
+    ) {
+      const handle = original.apply(this, args);
+      const seen = { stopped: false };
+      sweeps.push(seen);
+      return {
+        ...handle,
+        stop: () => {
+          seen.stopped = true;
+          handle.stop();
+        }
+      };
+    });
+    try {
+      const url = await createDatabase(container, 'failed_boot_sweep');
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(
+          createTestApp(url, {
+            SERVICE_ROLE: 'api',
+            EDITION: 'cloud',
+            HUB_ISSUER_URL: hub.issuer,
+            HUB_CLIENT_ID: host.hubClientId,
+            HUB_CLIENT_SECRET: 'integration-test-hub-secret-0001'
+          })
+        ).rejects.toThrow(/pg-boss is not installed/);
+      }
+      expect(sweeps).toEqual([{ stopped: true }, { stopped: true }]);
+    } finally {
+      spy.mockRestore();
+      await hub.stop();
+    }
   });
 });

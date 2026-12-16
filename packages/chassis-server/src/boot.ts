@@ -722,7 +722,10 @@ async function assemblePlatform<
   // in the background before they expire (PRDCT-3584), so a request never
   // waits on the hub's token endpoint when the sweep got there first. The
   // timer never holds the process open and pauses while draining.
-  hubGrant?.startSweep({ isDraining: () => state.draining });
+  const grantSweep = hubGrant?.startSweep({ isDraining: () => state.draining });
+  // A boot that fails after this point stops the timer (PRDCT-6532): a
+  // function host retries a failed cold start, one timer per retry otherwise.
+  if (grantSweep) opened.push(() => grantSweep.stop());
   // RP-initiated logout against the hub (SL-2, cloud only): builds the
   // end-session URL /sso/logout returns. Same key seam as the grant store
   // (it only decrypts if a future Better Auth starts encrypting id_tokens);
@@ -1036,7 +1039,7 @@ async function assemblePlatform<
   domainRef.current = domain;
 
   // The app's pool: read only by RATE_LIMIT_STORE=postgres (PRDCT-6525).
-  const limiters = await createRateLimiters<TBuckets>(env, logger, tool.rateLimiters, db.pool);
+  const limiters = await createRateLimiters<TBuckets>(env, logger, tool.rateLimiters, db.pool, opened);
   const core: PlatformCore<TEnvShape, TBuckets, TEvents, TToolOverrides> = { ...serviceCore, limiters };
 
   // OAuth-bearer verification: local JWKS (we minted the token) + live
