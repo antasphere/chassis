@@ -97,8 +97,7 @@ of section 4.3), then closes every pool and timer it opened. It serves nothing a
 `AUTO_MIGRATE` and `SERVICE_ROLE` are ignored by it. Throws on any failure (the deploy must stop),
 except an invalid environment (below),
 a database AHEAD of the image included. It creates `chassis_runtime.rate_limits` too when
-`RATE_LIMIT_STORE=postgres`, and `chassis_runtime.direct_upload_completions` when
-`FILES_DIRECT_UPLOAD=true`. It parses the same environment as the boot: with
+`RATE_LIMIT_STORE=postgres`. It parses the same environment as the boot: with
 `DEPLOYMENT_PROFILE=functions` set, `AUTH_SECRET` is required there too (without the profile it may
 be unset: the release encrypts nothing and writes nothing to `DATA_DIR`).
 
@@ -141,10 +140,11 @@ crons).
 ### 4.3 The runtime tables (fixed)
 
 Outside the tool's migrations, in a schema of their own, `chassis_runtime`, created by the release
-step (and by `runDue` if absent): `chassis_runtime.cron_runs` (the last run of each cron); with
-`RATE_LIMIT_STORE=postgres`, `chassis_runtime.rate_limits`; with `FILES_DIRECT_UPLOAD=true`,
+step (and by `runDue` if absent): `chassis_runtime.cron_runs` (the last run of each cron) and
 `chassis_runtime.direct_upload_completions` (one recorded upload per completion token: a second
-completion of the same token answers 400 `invalid_token`). A tool's drizzle migrations never see
+completion of the same token answers 400 `invalid_token`), whatever `FILES_DIRECT_UPLOAD` says,
+so turning the switch on later needs no new release (rc.4); with `RATE_LIMIT_STORE=postgres`,
+`chassis_runtime.rate_limits`. A tool's drizzle migrations never see
 them; a tool that does not use the profile never gets them. Each is read before it is created, so
 an app role with no right to create passes once the release made them (fixed in rc.2).
 
@@ -174,11 +174,15 @@ Server side:
    content address, records the file and its uploader, and answers like the streamed upload
    (`{ file, deduplicated }`).
 
-With the switch off (or `STORAGE_DRIVER` not `s3`) both routes answer 404
-`direct_upload_unavailable`; the SDK has `uploadFileDirect(name, bytes, contentType)` (the three steps) and the two
+With the switch on, discovery (`GET /api/v1/instance`) carries `features.directUpload: true`, and
+the dashboard's Content-Security-Policy adds the bucket's exact origin to `connect-src` (read from
+a presigned address at boot, so it is the origin the starts answer; rc.4, PRDCT-6539). With the
+switch off (or `STORAGE_DRIVER` not `s3`) `features.directUpload` is absent, the policy is the
+2.1 one byte for byte, and both routes answer 404 `direct_upload_unavailable`; the SDK has `uploadFileDirect(name, bytes, contentType)` (the three steps) and the two
 calls apart (`startDirectUpload`, `completeDirectUpload`).
 
-The URL and the token last 15 minutes. The bytes wait under `uploads/<workspace>/<id>` until the
+The URL and the token last 15 minutes, and the token records one upload: a completion that
+recorded nothing gives it back (the client may PUT again and complete), a recorded one keeps it. The bytes wait under `uploads/<workspace>/<id>` until the
 completion moves them; the staging object is deleted at the completion, success or not.
 
 The bucket needs:
@@ -193,6 +197,20 @@ server while they arrive (the bucket enforces the signed size and checksum inste
 re-checks both at the completion); one object is at most 5 GB (the bucket's single-copy limit at
 the move); the completion re-reads the whole object when the bucket kept no checksum (a store
 without checksums, such as an older MinIO).
+
+## 6.1 Database addresses (rc.4)
+
+`DATABASE_URL` and `DATABASE_DIRECT_URL` with `sslmode=prefer`, `require` or `verify-ca` are read
+as `sslmode=verify-full`: what pg 8 already does with those three (it warns at every process start
+that pg 9 will not). The TLS check is the same; the warning is gone. An address with
+`uselibpqcompat=true` is left as written.
+
+## 6.2 A workspace the person does not belong to (by design)
+
+A request naming a workspace (`X-Workspace-Id`, or an API key's pin) that the signed-in person is
+not an active member of answers 401 `unauthenticated`, exactly as a workspace that does not exist:
+the membership rule fails closed so the answer never tells a stranger which workspaces exist
+(`identity/resolve-membership.ts`, pinned by `test/integration/workspace-scoping.test.ts`).
 
 ## 7. Open
 

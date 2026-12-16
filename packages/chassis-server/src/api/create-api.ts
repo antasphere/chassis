@@ -839,6 +839,8 @@ export function createApiApp<
     logger
   };
   registerEntitlementGate(api, gateDeps);
+  /** Direct uploads answer: the switch on, and a store that presigns (the env refuses the switch without S3). */
+  const directUploadOn = Boolean(env.FILES_DIRECT_UPLOAD) && supportsDirectUpload(deps.storage);
   // Direct uploads (PRDCT-6525): judged and metered from the streamed upload's
   // declaration, only while the switch is on (api/direct-upload-gates.ts).
   if (env.FILES_DIRECT_UPLOAD) registerDirectUploadGates(api, gateDeps);
@@ -869,7 +871,14 @@ export function createApiApp<
               }
             : {})
         },
-        features: { mcp: true, oauth: true, files: true },
+        features: {
+          mcp: true,
+          oauth: true,
+          files: true,
+          // Present only while the direct uploads answer (the same test as
+          // the routes' service below), so a client chooses without trying.
+          ...(directUploadOn ? { directUpload: true } : {})
+        },
         // Present only while demo links sign people in here (the banner's cue).
         ...(demoSignIn ? { demoSignIn: true } : {}),
         // Present only on a cloud instance whose operator restricted the tool
@@ -1472,7 +1481,7 @@ export function createApiApp<
     // Direct uploads (PRDCT-6525): built only while the switch is on, and the
     // env refuses the switch without the S3 driver.
     directUploads:
-      env.FILES_DIRECT_UPLOAD && supportsDirectUpload(deps.storage)
+      directUploadOn && supportsDirectUpload(deps.storage)
         ? new DirectUploadService(
             deps.fileService,
             deps.storage,

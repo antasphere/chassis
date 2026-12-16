@@ -35,7 +35,7 @@ import { preflightSigningKey } from './identity/index.js';
 import { mcpRoutes } from './mcp/index.js';
 import { wellKnownRoutes } from './routes/index.js';
 import { instanceSettings, user as userTable, workspaceMembers, workspaces } from '@antasphere/chassis-db';
-import { FileService } from './files/index.js';
+import { DIRECT_UPLOAD_STAGING_PREFIX, FileService } from './files/index.js';
 import {
   createJobs,
   DEFAULT_USAGE_RETRY,
@@ -55,7 +55,7 @@ import {
   HubUsagePoster
 } from './entitlements/index.js';
 import { createLogger, type Logger } from './logger.js';
-import { createStorageDriver } from './storage/index.js';
+import { createStorageDriver, supportsDirectUpload, type StorageDriver } from './storage/index.js';
 import {
   createRateLimiters,
   ensureRateLimitTable,
@@ -1162,6 +1162,11 @@ async function assemblePlatform<
     }
   });
 
+  // The bucket's origin, while direct uploads are on: the dashboard's page
+  // sends the bytes there, and its policy allows nothing but itself
+  // otherwise. Read from a presigned address (signed locally, nothing is
+  // sent), so it is exactly the origin the starts will answer.
+  const cspConnectSrc = await directUploadOrigins(env, storage);
   const app = await createApp({
     logger,
     state,
@@ -1193,7 +1198,8 @@ async function assemblePlatform<
     hsts: hstsValue(env),
     rootMiddleware: tool.app?.rootMiddleware?.(env),
     cspFrameSrc: tool.app?.cspFrameSrc?.(env) ?? [],
-    cspImgSrc: tool.app?.cspImgSrc?.(env) ?? []
+    cspImgSrc: tool.app?.cspImgSrc?.(env) ?? [],
+    cspConnectSrc
   });
   rootApp.current = app;
 
@@ -1252,6 +1258,28 @@ function prepare<TEnvShape extends z.ZodRawShape, TDomain, TBuckets extends stri
   // address serves both, as in 2.1.
   const lockUrl = env.DATABASE_DIRECT_URL ?? env.DATABASE_URL;
   return { env, logger, lockUrl };
+}
+
+/** The SHA-256 of no bytes, base64: what the origin probe's presign signs. */
+const EMPTY_SHA256_BASE64 = '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
+
+/**
+ * The bucket origin a browser sends direct uploads to, or none while the
+ * switch is off (the dashboard's policy is then the same as before, byte for
+ * byte).
+ */
+export async function directUploadOrigins(
+  env: { FILES_DIRECT_UPLOAD?: boolean | undefined },
+  storage: StorageDriver
+): Promise<string[]> {
+  if (!env.FILES_DIRECT_UPLOAD || !supportsDirectUpload(storage)) return [];
+  const { url } = await storage.presignPut(`${DIRECT_UPLOAD_STAGING_PREFIX}csp-origin`, {
+    contentType: 'application/octet-stream',
+    sizeBytes: 0,
+    sha256Base64: EMPTY_SHA256_BASE64,
+    expiresInSeconds: 1
+  });
+  return [new URL(url).origin];
 }
 
 /** The tool's pool and drizzle handle on `url`, sized and logged. */

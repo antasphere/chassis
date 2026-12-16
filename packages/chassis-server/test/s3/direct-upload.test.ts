@@ -299,6 +299,21 @@ describe('direct uploads through MinIO', () => {
     expect(await staging()).toEqual([]);
   });
 
+  it("discovery says the direct upload is on, and the dashboard may send to the bucket's origin alone", async () => {
+    const info = (await readJson(await app.app.request('/api/v1/instance'))) as {
+      features: Record<string, boolean>;
+    };
+    expect(info.features).toEqual({ mcp: true, oauth: true, files: true, directUpload: true });
+    const csp = (await app.app.request('/')).headers.get('content-security-policy') ?? '';
+    const endpoint = new URL(String(app.env.S3_ENDPOINT)).origin;
+    expect(csp.split('; ').filter((d) => d.startsWith('connect-src'))).toEqual([
+      `connect-src 'self' ${endpoint}`
+    ]);
+    // The origin a start answers is that one, exactly.
+    const started = await start('origin.txt', Buffer.from('origin'));
+    expect(new URL(started.url).origin).toBe(endpoint);
+  });
+
   it('the two routes keep the 1 MiB JSON cap: a larger body is refused before any handler', async () => {
     // The streamed upload's own cap is MAX_FILE_SIZE_MB; these routes carry
     // a token or a name, never bytes.
@@ -374,6 +389,15 @@ describe('the switch', () => {
           headers: { 'content-type': 'application/json', cookie: offCookie },
           body: JSON.stringify(body)
         });
+      // Discovery and the dashboard's policy are what they were before 2.2.0.
+      const info = (await readJson(await off.app.request('/api/v1/instance'))) as {
+        features: Record<string, boolean>;
+      };
+      expect(info.features).toEqual({ mcp: true, oauth: true, files: true });
+      const offCsp = (await off.app.request('/')).headers.get('content-security-policy');
+      const onCsp = (await app.app.request('/')).headers.get('content-security-policy');
+      expect(offCsp).toContain("connect-src 'self';");
+      expect(offCsp).toBe(onCsp!.replace(` ${new URL(String(app.env.S3_ENDPOINT)).origin}`, ''));
       const bytes = Buffer.from('switch off');
       for (const res of [
         await call('/files/direct-uploads', {

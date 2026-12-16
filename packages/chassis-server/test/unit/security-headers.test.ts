@@ -129,3 +129,17 @@ describe('HSTS', () => {
     });
   });
 });
+
+describe('connect-src (PRDCT-6539)', () => {
+  it('without extra sources the policy is the same as passing none, byte for byte', () => {
+    expect(buildCsp(['sha256-x'])).toBe(buildCsp(['sha256-x'], { connectSrc: [] }));
+    expect(buildCsp(['sha256-x'])).toContain("; connect-src 'self'; ");
+  });
+
+  it('adds each source after self, and changes no other directive', () => {
+    const plain = buildCsp(['sha256-x']);
+    const withBucket = buildCsp(['sha256-x'], { connectSrc: ['https://bucket.example.test'] });
+    expect(withBucket).toContain("; connect-src 'self' https://bucket.example.test; ");
+    expect(withBucket.replace(' https://bucket.example.test', '')).toBe(plain);
+  });
+});

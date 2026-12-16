@@ -67,6 +67,8 @@ export interface AppDeps {
   cspFrameSrc?: readonly string[] | undefined;
   /** Extra `img-src` sources of the dashboard CSP (e.g. `blob:` for a tool whose dashboard shows images it fetched). */
   cspImgSrc?: readonly string[] | undefined;
+  /** Extra `connect-src` origins (the bucket's, while direct uploads are on). */
+  cspConnectSrc?: readonly string[] | undefined;
 }
 
 /**
@@ -103,7 +105,8 @@ export async function createApp({
   hsts,
   rootMiddleware,
   cspFrameSrc,
-  cspImgSrc
+  cspImgSrc,
+  cspConnectSrc
 }: AppDeps): Promise<Hono> {
   const app = new Hono();
 
@@ -117,7 +120,8 @@ export async function createApp({
   }
   const csp = buildCsp(indexHtml ? inlineScriptHashes(indexHtml) : [], {
     frameSrc: [...(cspFrameSrc ?? [])],
-    imgSrc: [...(cspImgSrc ?? [])]
+    imgSrc: [...(cspImgSrc ?? [])],
+    connectSrc: [...(cspConnectSrc ?? [])]
   });
 
   app.use('*', requestId(logger));

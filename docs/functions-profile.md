@@ -32,7 +32,7 @@ Set on every function (the request function and the scheduled one share them):
 | `DEPLOYMENT_PROFILE`             | `functions`                    | The boot refuses, naming every gap, unless `SERVICE_ROLE`, `AUTO_MIGRATE`, `AUTH_SECRET`, `SETUP_TOKEN`, `STORAGE_DRIVER`, `ERASURE_LOG_STORE` and `RATE_LIMIT_STORE` are set as below. |
 | `SERVICE_ROLE`                   | `api`                          | No poller, no cron timer: the scheduled function does that work.                                                                                                                        |
 | `AUTO_MIGRATE`                   | `false`                        | Migrations belong to the release step; a cold start never migrates.                                                                                                                     |
-| `DATABASE_URL`                   | the pooled address             | What the app and the job runtime use (Neon: the `-pooler` host).                                                                                                                        |
+| `DATABASE_URL`                   | the pooled address             | What the app and the job runtime use (Neon: the `-pooler` host). `sslmode=require` is read as `verify-full`, pg's own behaviour, without its warning.                                   |
 | `DATABASE_DIRECT_URL`            | the direct address             | What holds one server session: the advisory locks (migrations, the job install, last-owner, hub grant, connections).                                                                    |
 | `DATABASE_POOL_MAX`              | small, e.g. `3`                | Connections each instance's app pool may hold; instances multiply it.                                                                                                                   |
 | `JOBS_POOL_MAX`                  | small, e.g. `2`                | The same for the job runtime's own pool.                                                                                                                                                |
@@ -63,7 +63,8 @@ must stop there. A request function started on a database the release never ran 
 boot: migrations pending, or "pg-boss is not installed".
 
 The release also creates `chassis_runtime.rate_limits` when `RATE_LIMIT_STORE=postgres`, and
-`chassis_runtime.direct_upload_completions` when `FILES_DIRECT_UPLOAD=true`. It reads the same
+`chassis_runtime.direct_upload_completions` on every release (turning `FILES_DIRECT_UPLOAD` on
+later needs no new release). It reads the same
 environment as the request function and refuses the same way: give it that environment. (Outside
 the profile, `AUTH_SECRET` may be absent where the release runs: it encrypts nothing and writes
 nothing to `DATA_DIR`. With `DEPLOYMENT_PROFILE=functions` set, the profile's checks apply and
@@ -94,7 +95,8 @@ always-on `worker` or `all` instance: that one already fires the crons.
 ## The bucket
 
 - **CORS** (with direct uploads): allow `PUT` from the dashboard's origin with the request headers
-  `content-type` and `x-amz-checksum-sha256`.
+  `content-type` and `x-amz-checksum-sha256`. The dashboard's own policy already allows the
+  bucket's origin while the switch is on, and discovery says `features.directUpload: true`.
 - **Lifecycle**: expire the `uploads/` prefix after one day (direct uploads that were started and
   never completed).
 - The erasure record lives under `_chassis/erasures/`: never expire it, never delete it by hand.

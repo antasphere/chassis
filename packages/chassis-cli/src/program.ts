@@ -53,7 +53,7 @@ export function createProgram<TClient extends ChassisClient<string>>(
       .option('--profile <name>', 'use this saved profile (an instance) instead of the active one')
       .option(
         '--org <id-or-name>',
-        `run in this Antasphere organization, by its id or name (or ${identity.envPrefix}_ORG; default: your default organization)`
+        `run in this organization, by its id or name (or ${identity.envPrefix}_ORG; default: your default organization)`
       )
       .option(
         '--workspace <id-or-name>',
