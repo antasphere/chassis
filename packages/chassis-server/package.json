@@ -124,7 +124,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "lint": "eslint src test",
     "test": "vitest run --dir test/unit",
-    "test:integration": "vitest run --dir test/integration",
+    "test:integration": "vitest run --dir test/integration && vitest run --dir test/s3",
     "db:generate": "drizzle-kit generate --config test/host/drizzle.config.ts --name chassis_baseline"
   },
   "dependencies": {
