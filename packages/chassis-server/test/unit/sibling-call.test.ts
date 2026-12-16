@@ -76,6 +76,8 @@ function harness(
     person?: PersonOfRequest | null;
     onHub?: boolean;
     fleetRead?: boolean;
+    /** HUB_FLEET_READ=lazy: the fleet names nothing and was never read until this settles. */
+    lazyFleet?: Promise<void>;
     access?: GrantAccess;
     central?: string | null | Error;
     overallMs?: number;
@@ -87,6 +89,7 @@ function harness(
   const grantCalls: string[] = [];
   const centralReads: string[] = [];
   const { lines, logger } = makeLogger();
+  let lazyRead = false;
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const headers = Object.fromEntries(
@@ -144,10 +147,23 @@ function harness(
       }
     },
     issuerUrl: 'https://hub.example/',
-    fleet: {
-      tool: (slug) => (slug === 'twin' || slug === 'other' ? { ...TWIN, slug } : null),
-      fetchedAt: opts.fleetRead === false ? null : new Date()
-    },
+    fleet: opts.lazyFleet
+      ? {
+          tool: (slug) => (lazyRead && (slug === 'twin' || slug === 'other') ? { ...TWIN, slug } : null),
+          get fetchedAt() {
+            return lazyRead ? new Date() : null;
+          }
+        }
+      : {
+          tool: (slug) => (slug === 'twin' || slug === 'other' ? { ...TWIN, slug } : null),
+          fetchedAt: opts.fleetRead === false ? null : new Date()
+        },
+    fleetWait: opts.lazyFleet
+      ? () =>
+          opts.lazyFleet!.then(() => {
+            lazyRead = true;
+          })
+      : undefined,
     logger: logger as never,
     fetchImpl,
     timeoutMs: 1000,
@@ -244,6 +260,20 @@ describe('the sibling call · before any conversation', () => {
       'unavailable'
     );
     expect(h.calls).toEqual([]);
+  });
+
+  it('HUB_FLEET_READ=lazy: a call made before the first fleet read waits for it, then converses', async () => {
+    let read!: () => void;
+    const lazyFleet = new Promise<void>((resolve) => (read = resolve));
+    const h = harness(happyScript(), { lazyFleet });
+    const pending = h.siblings.call('twin', async () => ({ kind: 'ok' as const, value: 7 }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h.calls).toEqual([]); // nothing asked of the hub before the list is read
+    read();
+    expect(await pending).toEqual({ kind: 'ok', value: 7 });
+    expect(h.calls.map((c) => `${c.method} ${c.path.split('?')[0]}`)[0]).toBe(
+      'POST /api/v1/sso/connect-token'
+    );
   });
 
   it('a local workspace (no hub organization) has no twin: sibling_workspace_missing before the hub is asked', async () => {

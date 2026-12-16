@@ -275,6 +275,29 @@ export async function bootPlatform<
     );
   }
 
+  // One-workspace mode (WORKSPACE_MODE=single, PRDCT-6525): an instance that
+  // already holds several workspaces cannot be one, so the boot refuses it,
+  // as the edition-flip guard refuses (the pool closed, a throw). None (before
+  // setup) or one boots. Read once migrations are applied; a schema still
+  // pending has no workspaces table to count, and refuses readiness anyway.
+  if (env.WORKSPACE_MODE === 'single') {
+    let held = 0;
+    try {
+      const [row] = await db.db.select({ n: count() }).from(workspaces);
+      held = row?.n ?? 0;
+    } catch (cause) {
+      if (!migrationsPending) throw cause;
+    }
+    if (held > 1) {
+      const message =
+        `refusing to boot: WORKSPACE_MODE=single but this instance holds ${held} workspaces. ` +
+        'Set WORKSPACE_MODE=multi, or remove workspaces until one remains.';
+      logger.error({ workspaces: held }, message);
+      await db.pool.end();
+      throw new Error(message);
+    }
+  }
+
   // The first-boot claim credential (PRDCT-1347): SETUP_TOKEN, or a token
   // generated into the data volume while the instance is unclaimed. A boot
   // that cannot read the stamp (pending migrations, pre-stamp schema) is
@@ -591,10 +614,17 @@ export async function bootPlatform<
   const fleetOrigins = hub
     ? new FleetOrigins({ issuerUrl: hub.issuerUrl, logger, dials: overrides.fleetOriginsDials })
     : null;
+  // HUB_FLEET_READ=lazy (PRDCT-6525): the read starts and the boot goes on,
+  // so a cold start never waits on the hub; every reader that decides on the
+  // list (the webhook policy's three checks, the sibling connect and call)
+  // awaits the first read through `fleetRead` instead.
+  const lazyFleet = env.HUB_FLEET_READ === 'lazy';
   if (fleetOrigins) {
-    await fleetOrigins.refresh();
+    if (lazyFleet) void fleetOrigins.refresh();
+    else await fleetOrigins.refresh();
     fleetOrigins.start({ isDraining: () => state.draining });
   }
+  const fleetRead = fleetOrigins && lazyFleet ? () => fleetOrigins.whenRead() : undefined;
   const webhooks = new WebhookService({
     db: db.db,
     logger,
@@ -611,7 +641,8 @@ export async function bootPlatform<
     publicBaseUrl: env.PUBLIC_BASE_URL,
     catalog: webhookCatalog,
     dials: overrides.webhookDials,
-    fetchOptions: overrides.webhookFetch
+    fetchOptions: overrides.webhookFetch,
+    fleetRead
   });
 
   // The live user-scoped federation stack (cloud only, internal/federation.md):
@@ -746,6 +777,7 @@ export async function bootPlatform<
           grant: hubGrant,
           issuerUrl: hub.issuerUrl,
           fleet: fleetOrigins,
+          fleetWait: fleetRead,
           logger,
           timeoutMs: hubDials.tokenTimeoutMs,
           fetchImpl: overrides.siblingFetch
@@ -892,7 +924,7 @@ export async function bootPlatform<
     entitlements: seams.entitlements,
     usage: seams.usage,
     events,
-    workspaces: new WorkspaceService(db.db)
+    workspaces: new WorkspaceService(db.db, { single: env.WORKSPACE_MODE === 'single' })
   });
 
   // API-key pepper registry (ADR 008): version 1 is the AUTH_SECRET-derived
@@ -962,7 +994,8 @@ export async function bootPlatform<
   const domain = tool.services(serviceCore);
   domainRef.current = domain;
 
-  const limiters = await createRateLimiters<TBuckets>(env, logger, tool.rateLimiters);
+  // The app's pool: read only by RATE_LIMIT_STORE=postgres (PRDCT-6525).
+  const limiters = await createRateLimiters<TBuckets>(env, logger, tool.rateLimiters, db.pool);
   const core: PlatformCore<TEnvShape, TBuckets, TEvents, TToolOverrides> = { ...serviceCore, limiters };
 
   // OAuth-bearer verification: local JWKS (we minted the token) + live

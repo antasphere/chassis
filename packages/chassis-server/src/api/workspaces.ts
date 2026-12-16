@@ -115,6 +115,12 @@ export type WorkspaceCreationRefusal =
   | 'restricted_tool';
 
 export interface WorkspaceCreationPolicy {
+  /**
+   * `WORKSPACE_MODE=single` (PRDCT-6525): the instance holds the one
+   * workspace setup created, so creation is closed for everyone, as the
+   * `maxPerUser` 0 switch closes it. Absent = `multi`.
+   */
+  single?: boolean | undefined;
   /** `MAX_WORKSPACES_PER_USER`. 0 closes creation for everyone, on both editions. */
   maxPerUser: number;
   /**
@@ -139,6 +145,7 @@ export interface WorkspaceCreationPolicy {
  * reported in.
  *
  *  - sessions only;
+ *  - one-workspace mode (`WORKSPACE_MODE=single`) closes the door;
  *  - the operator's dial at 0 closes the door on both editions;
  *  - a GUEST-ONLY user (every active membership is `origin='guest'`) is an
  *    outsider invited to single resources (D2): refused like every other
@@ -154,6 +161,7 @@ export async function workspaceCreationRefusal(
   caller: { userId: string; via: 'session' | 'api_key' | 'oauth' }
 ): Promise<WorkspaceCreationRefusal | null> {
   if (caller.via !== 'session') return 'session_required';
+  if (policy.single) return 'workspace_creation_disabled';
   if (policy.maxPerUser === 0) return 'workspace_creation_disabled';
   const rows = await conn
     .select({ origin: workspaceMembers.origin, role: workspaceMembers.role })
@@ -286,6 +294,8 @@ export interface WorkspaceRouteDeps {
   clientIp: ClientIpFn;
   wall: WorkspaceCreateWall;
   maxPerUser: number;
+  /** `WORKSPACE_MODE=single` (see `WorkspaceCreationPolicy.single`). Absent = `multi`. */
+  single?: boolean | undefined;
   /** `TOOL_RESTRICTED` (see `WorkspaceCreationPolicy.restricted`). */
   restricted: boolean;
   cloud?: WorkspaceCloudDeps | undefined;
@@ -296,9 +306,14 @@ export interface WorkspaceRouteDeps {
 }
 
 export function workspaceCreationPolicy(
-  deps: Pick<WorkspaceRouteDeps, 'maxPerUser' | 'restricted' | 'cloud'>
+  deps: Pick<WorkspaceRouteDeps, 'single' | 'maxPerUser' | 'restricted' | 'cloud'>
 ): WorkspaceCreationPolicy {
-  return { maxPerUser: deps.maxPerUser, restricted: deps.restricted, hasHubLink: deps.cloud?.hasHubLink };
+  return {
+    single: deps.single,
+    maxPerUser: deps.maxPerUser,
+    restricted: deps.restricted,
+    hasHubLink: deps.cloud?.hasHubLink
+  };
 }
 
 export function registerWorkspaceRoutes(api: OpenAPIHono, deps: WorkspaceRouteDeps): void {

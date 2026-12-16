@@ -6,6 +6,7 @@ import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { eq, isNull } from 'drizzle-orm';
 import { apiKeys, auditLog, connections } from '@antasphere/chassis-db';
 import { FakeHub, LEGACY_GRANT_SCOPE, type HubUserFixture } from '@antasphere/chassis-server/testing';
+import { FleetOrigins } from '@antasphere/chassis-server/webhooks';
 import {
   CONNECTION_SIBLING_LOCK_NAMESPACE,
   ConnectionService,
@@ -815,5 +816,78 @@ describe.skipIf(!host.connections)('the service on its own: what the two-instanc
     expect(connection).toMatchObject({ connected: true, sibling: { endpointId: 'ep-scripted-1' } });
     expect(warned.some((m) => m.includes('lock connection errored'))).toBe(true);
     expect(await lockHolders()).toEqual([]);
+  });
+
+  it('HUB_FLEET_READ=lazy: the connect and the disconnect of a cold instance wait for the first fleet read instead of answering unavailable', async () => {
+    await here.db.db.delete(connections).where(eq(connections.workspaceId, hereWorkspace));
+    /** A cold instance's fleet: its first read is in flight, the hub slow to answer. */
+    const coldFleet = () => {
+      const fleet = new FleetOrigins({
+        issuerUrl: hub.issuer,
+        logger,
+        fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+          await new Promise((r) => setTimeout(r, 400));
+          return fetch(input, init);
+        }) as typeof fetch
+      });
+      void fleet.refresh();
+      return fleet;
+    };
+    const lazyService = (answers: Record<string, Reply[]>, seen: string[]) => {
+      const fleet = coldFleet();
+      const connector = new SiblingConnector({
+        grant,
+        issuerUrl: hub.issuer,
+        fleet,
+        fleetWait: () => fleet.whenRead(),
+        logger,
+        fetchImpl: scripted(answers, seen),
+        timeoutMs: 2000
+      });
+      const svc = new ConnectionService({
+        db: here.db.db,
+        logger,
+        authSecret: here.authSecret,
+        publicBaseUrl: hereBase,
+        catalog: here.connections.catalog,
+        getTool: () => null,
+        instanceName: host.identity.displayName,
+        sibling: connector,
+        connectionString: hereDb
+      });
+      return { svc, fleet };
+    };
+
+    const connectSeen: string[] = [];
+    const cold = lazyService(happy(), connectSeen);
+    expect(cold.fleet.fetchedAt).toBeNull();
+    const connection = await cold.svc.connectSibling({ workspaceId: hereWorkspace, userId }, 'twin');
+    expect(connection).toMatchObject({ connected: true, sibling: { endpointId: 'ep-scripted-1' } });
+    expect(cold.fleet.fetchedAt).not.toBeNull();
+    expect(connectSeen[0]).toBe('POST /api/v1/sso/connect-token');
+
+    const disconnectSeen: string[] = [];
+    const again = lazyService(
+      {
+        'POST /api/v1/sso/connect-token': [{ status: 200, body: { token: 'connect-jwt', expiresAt: 'x' } }],
+        'POST /api/v1/sso/cli-connect': [{ status: 201, body: { key: 'tk_person_key_000000000001' } }],
+        'GET /api/v1/me': [
+          { status: 200, body: { workspaces: [{ id: ORG_TWIN_WORKSPACE, centralAccountId }] } }
+        ],
+        'GET /api/v1/webhooks': [{ status: 200, body: { webhooks: [], nextCursor: null } }],
+        'DELETE /api/v1/webhooks/ep-scripted-1': [{ status: 404, body: { error: { code: 'not_found' } } }],
+        'DELETE /api/v1/cli/auth/key': [{ status: 200, body: { revoked: true, id: 'k' } }]
+      },
+      disconnectSeen
+    );
+    expect(again.fleet.fetchedAt).toBeNull();
+    const after = await again.svc.disconnectSibling({ workspaceId: hereWorkspace, userId }, 'twin');
+    expect(after.connected).toBe(false);
+    expect(disconnectSeen).toContain('DELETE /api/v1/webhooks/ep-scripted-1');
+    const rows = await here.db.db
+      .select()
+      .from(connections)
+      .where(eq(connections.workspaceId, hereWorkspace));
+    expect(rows).toEqual([]);
   });
 });

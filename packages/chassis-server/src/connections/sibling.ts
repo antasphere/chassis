@@ -90,6 +90,11 @@ export interface SiblingConnectorDeps {
   /** The hub's issuer URL (`HUB_ISSUER_URL`): the connect-token route lives under its `/api/v1`. */
   issuerUrl: string;
   fleet: Pick<FleetOrigins, 'tool' | 'fetchedAt'>;
+  /**
+   * Awaited before the fleet list is read when it may not be read yet:
+   * `HUB_FLEET_READ=lazy` (PRDCT-6525). Absent, nothing is awaited.
+   */
+  fleetWait?: (() => Promise<void>) | undefined;
   logger: Logger;
   /** Per-call budget for the hub and the sibling; a connect is one deliberate human act, awaited once. */
   timeoutMs?: number | undefined;
@@ -180,6 +185,14 @@ export class SiblingConnector {
     const left = budget.deadlineAt - Date.now();
     if (left <= 0) return null;
     return AbortSignal.timeout(Math.min(this.timeoutMs, left));
+  }
+
+  /**
+   * The first fleet read to wait for before `resolve` and `fleetRead` decide
+   * (`HUB_FLEET_READ=lazy`), or null when there is nothing to wait for.
+   */
+  fleetSettling(): Promise<void> | null {
+    return this.deps.fleetWait?.() ?? null;
   }
 
   /** The sibling as the hub lists it, by registry slug; null when the fleet list (as last read) names none. */

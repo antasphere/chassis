@@ -161,6 +161,12 @@ export interface WebhookServiceDeps {
   dials?: Partial<WebhookDials> | undefined;
   /** Test seams of the guarded fetch (a lookup, a transport). */
   fetchOptions?: SafeFetchOptions | undefined;
+  /**
+   * Awaited before the policy judges a URL (registration, update, every
+   * attempt) when the fleet list may not be read yet: `HUB_FLEET_READ=lazy`
+   * (PRDCT-6525). Absent, nothing is awaited.
+   */
+  fleetRead?: (() => Promise<void>) | undefined;
   now?: () => Date;
 }
 
@@ -440,6 +446,8 @@ export class WebhookService implements WebhookEmitter {
    * Answers the row as it is after the attempt.
    */
   async attempt(deliveryId: string, opts: { retryable: boolean }): Promise<WebhookDeliveryRow | null> {
+    // The fleet list the policy reads at the send, once read (lazy fleet read only).
+    if (this.deps.fleetRead) await this.deps.fleetRead();
     const [delivery] = await this.deps.db
       .select()
       .from(webhookDeliveries)
@@ -788,6 +796,7 @@ export class WebhookService implements WebhookEmitter {
     createdBy: string,
     input: WebhookEndpointCreate
   ): Promise<{ endpoint: WebhookEndpoint; secret: string }> {
+    if (this.deps.fleetRead) await this.deps.fleetRead();
     this.checkUrl(input.url);
     this.checkSubscription(input.events, input.filters);
     const secret = generateWebhookSecret();
@@ -860,7 +869,10 @@ export class WebhookService implements WebhookEmitter {
     id: string,
     patch: WebhookEndpointUpdate
   ): Promise<WebhookEndpoint | null> {
-    if (patch.url !== undefined) this.checkUrl(patch.url);
+    if (patch.url !== undefined) {
+      if (this.deps.fleetRead) await this.deps.fleetRead();
+      this.checkUrl(patch.url);
+    }
     this.checkSubscription(patch.events, patch.filters);
     const now = this.now();
     const reEnabled = patch.enabled === true;
