@@ -27,25 +27,25 @@ each deploy, what the bucket needs, and what is known to be different.
 
 Set on every function (the request function and the scheduled one share them):
 
-| Variable                         | Set it to                      | Why                                                                                                                  |
-| -------------------------------- | ------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
-| `DEPLOYMENT_PROFILE`             | `functions`                    | The boot checks the rest of this table and refuses, naming every gap, when something is missing.                     |
-| `SERVICE_ROLE`                   | `api`                          | No poller, no cron timer: the scheduled function does that work.                                                     |
-| `AUTO_MIGRATE`                   | `false`                        | Migrations belong to the release step; a cold start never migrates.                                                  |
-| `DATABASE_URL`                   | the pooled address             | What the app and the job runtime use (Neon: the `-pooler` host).                                                     |
-| `DATABASE_DIRECT_URL`            | the direct address             | What holds one server session: the advisory locks (migrations, the job install, last-owner, hub grant, connections). |
-| `DATABASE_POOL_MAX`              | small, e.g. `3`                | Connections each instance's app pool may hold; instances multiply it.                                                |
-| `JOBS_POOL_MAX`                  | small, e.g. `2`                | The same for the job runtime's own pool.                                                                             |
-| `AUTH_SECRET`, `SETUP_TOKEN`     | set                            | No disk to keep a generated secret or token between instances.                                                       |
-| `STORAGE_DRIVER`                 | `s3` with the `S3_*` keys      | No disk that outlives the instance.                                                                                  |
-| `ERASURE_LOG_STORE`              | `storage`                      | The erasure record must outlive the instance so a database restore never brings an erased account back.              |
-| `RATE_LIMIT_STORE`               | `postgres` (or Redis)          | Counters shared by every instance.                                                                                   |
-| `UNCAUGHT_EXCEPTION`             | `exit`                         | A broken instance is replaced rather than kept answering 503.                                                        |
-| `FILES_DIRECT_UPLOAD`            | `true` when files can be large | The host caps a request body (Vercel: 4.5 MB); direct uploads go around the cap.                                     |
-| `HUB_FLEET_READ`                 | `lazy` (cloud edition)         | A cold start does not wait on the hub's fleet list.                                                                  |
-| `DATA_DIR`                       | under `/tmp`                   | Only scratch is written there (upload spools).                                                                       |
-| `TRUST_PROXY`, `PUBLIC_BASE_URL` | `true`, the public address     | As on any host behind a proxy.                                                                                       |
-| `WORKSPACE_MODE`                 | `single` if wanted             | One workspace only (below). Not with `EDITION=cloud` in 2.2.0.                                                       |
+| Variable                         | Set it to                      | Why                                                                                                                                                                                     |
+| -------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DEPLOYMENT_PROFILE`             | `functions`                    | The boot refuses, naming every gap, unless `SERVICE_ROLE`, `AUTO_MIGRATE`, `AUTH_SECRET`, `SETUP_TOKEN`, `STORAGE_DRIVER`, `ERASURE_LOG_STORE` and `RATE_LIMIT_STORE` are set as below. |
+| `SERVICE_ROLE`                   | `api`                          | No poller, no cron timer: the scheduled function does that work.                                                                                                                        |
+| `AUTO_MIGRATE`                   | `false`                        | Migrations belong to the release step; a cold start never migrates.                                                                                                                     |
+| `DATABASE_URL`                   | the pooled address             | What the app and the job runtime use (Neon: the `-pooler` host).                                                                                                                        |
+| `DATABASE_DIRECT_URL`            | the direct address             | What holds one server session: the advisory locks (migrations, the job install, last-owner, hub grant, connections).                                                                    |
+| `DATABASE_POOL_MAX`              | small, e.g. `3`                | Connections each instance's app pool may hold; instances multiply it.                                                                                                                   |
+| `JOBS_POOL_MAX`                  | small, e.g. `2`                | The same for the job runtime's own pool.                                                                                                                                                |
+| `AUTH_SECRET`, `SETUP_TOKEN`     | set                            | No disk to keep a generated secret or token between instances.                                                                                                                          |
+| `STORAGE_DRIVER`                 | `s3` with the `S3_*` keys      | No disk that outlives the instance.                                                                                                                                                     |
+| `ERASURE_LOG_STORE`              | `storage`                      | The erasure record must outlive the instance so a database restore never brings an erased account back.                                                                                 |
+| `RATE_LIMIT_STORE`               | `postgres` (or Redis)          | Counters shared by every instance.                                                                                                                                                      |
+| `UNCAUGHT_EXCEPTION`             | `exit`                         | A broken instance is replaced rather than kept answering 503.                                                                                                                           |
+| `FILES_DIRECT_UPLOAD`            | `true` when files can be large | The host caps a request body (Vercel: 4.5 MB); direct uploads go around the cap.                                                                                                        |
+| `HUB_FLEET_READ`                 | `lazy` (cloud edition)         | A cold start does not wait on the hub's fleet list.                                                                                                                                     |
+| `DATA_DIR`                       | under `/tmp`                   | Only scratch is written there (upload spools).                                                                                                                                          |
+| `TRUST_PROXY`, `PUBLIC_BASE_URL` | `true`, the public address     | As on any host behind a proxy.                                                                                                                                                          |
+| `WORKSPACE_MODE`                 | `single` if wanted             | One workspace only (below). Not with `EDITION=cloud` in 2.2.0.                                                                                                                          |
 
 ## Every deploy: the release step
 
@@ -60,7 +60,11 @@ It applies the migrations under their lock, installs the job runtime's schema wi
 and schedule the tool declares, creates the runtime tables (`chassis_runtime`), and closes
 everything it opened. It uses `DATABASE_DIRECT_URL` when set. It throws on any failure: the deploy
 must stop there. A request function started on a database the release never ran on refuses to
-boot ("pg-boss is not installed").
+boot: migrations pending, or "pg-boss is not installed".
+
+The release also creates `chassis_runtime.rate_limits` when `RATE_LIMIT_STORE=postgres`. It
+needs `PUBLIC_BASE_URL` and the database variables; `AUTH_SECRET` may be absent there (it
+encrypts nothing and writes nothing to `DATA_DIR`).
 
 ## Every minute: the scheduled function
 
@@ -104,6 +108,11 @@ nothing.
   checksum, the completion re-reads the whole object.
 - **The erasure record on storage**: each cold start lists `_chassis/erasures/` and reads every
   object, so the read grows with the number of erased accounts.
+- **Moving an always-on instance to functions**: the always-on clock keeps no record of its runs,
+  so the first `runDue` on such a database runs each cron whose last due time is later than the
+  cron's installation once, at once (a nightly purge, for instance, runs at the first call).
+- **A failed boot retried**: from 2.2.0 a boot that throws closes every pool and connection it had
+  opened, so the request function may retry it on the next request.
 - **The lazy fleet read** makes one extra read of the hub's fleet list about a minute after a cold
   start.
 - **The Postgres rate-limit store** uses named prepared statements through the pooled address.
