@@ -159,6 +159,8 @@ describe('jobs.runDue on an api-role instance (PRDCT-6525)', () => {
     expect(Date.now() - Date.parse(fired[0]!.dueAt)).toBeLessThan(10 * 60_000);
     expect(first.queues[APIKEY_EXPIRY_QUEUE]).toEqual({ completed: 1, failed: 0 });
     expect(first.stoppedBy).toBe('drained');
+    // A cron not due since it was installed (the chassis's nightly, recorded at the install a moment ago) does not fire.
+    expect(first.crons.filter((c) => c.queue === IDEMPOTENCY_PURGE_QUEUE)).toEqual([]);
     expect(await jobsIn(APIKEY_EXPIRY_QUEUE)).toBe(1);
     expect(await jobsIn(APIKEY_EXPIRY_QUEUE, 'completed')).toBe(1);
 
@@ -212,6 +214,19 @@ describe('jobs.runDue on an api-role instance (PRDCT-6525)', () => {
     expect(await stateOf(past)).toBe('completed');
     expect(await stateOf(future)).toBe('created');
     await app.jobs.timers.cancel(WEBHOOK_EVENTS_QUEUE, { id: future });
+  });
+
+  it("pg-boss's maintenance runs first: a run past its expiry is failed back to its retry, then run", async () => {
+    const id = await app.jobs.timers.schedule(WEBHOOK_EVENTS_QUEUE, {}, { inSeconds: 0 });
+    // A run some instance started an hour ago and never finished (a function that was cut off).
+    await app.db.pool.query(
+      `UPDATE pgboss.job SET state = 'active', started_on = now() - interval '1 hour', expire_in = interval '1 minute'
+        WHERE id = $1`,
+      [id]
+    );
+    const report = await app.jobs.runDue({ budgetMs: 20_000 });
+    expect(report.stoppedBy).toBe('drained');
+    expect(await stateOf(id)).toBe('completed');
   });
 
   it('an aborted signal starts nothing: the due timer stays queued', async () => {
