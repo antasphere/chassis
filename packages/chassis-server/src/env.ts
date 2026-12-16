@@ -151,6 +151,18 @@ const highEntropySecret = (min: number) =>
 const chassisEnvShape = (version: string) => ({
   /** Postgres connection string. The only required variable. */
   DATABASE_URL: z.string().min(1, 'required — postgres://user:pass@host:5432/db'),
+  /**
+   * A DIRECT (unpooled) Postgres address, for what must hold one server session:
+   * the session-level advisory locks (migrations, the job install, the
+   * last-owner and hub-grant locks, the connection locks) and the release step.
+   * Set it when DATABASE_URL goes through a transaction-mode pooler (PgBouncer,
+   * Neon's pooled host); unset = DATABASE_URL serves both (PRDCT-6525).
+   */
+  DATABASE_DIRECT_URL: optionalString(z.string().min(1)),
+  /** Connections the app's pool may hold per instance (the default keeps 2.1's ten). */
+  DATABASE_POOL_MAX: numeric(z.coerce.number().int().min(1).max(500).default(10)),
+  /** Connections the job runtime's own pool may hold per instance (the default keeps 2.1's ten). */
+  JOBS_POOL_MAX: numeric(z.coerce.number().int().min(1).max(500).default(10)),
   /** Port the single HTTP listener binds. */
   PORT: numeric(z.coerce.number().int().min(1).max(65535).default(3000)),
   /** Bind address. */
@@ -167,6 +179,20 @@ const chassisEnvShape = (version: string) => ({
   AUTO_MIGRATE: booleanish.default(true),
   /** all = API + workers in one process; api = HTTP only; worker = jobs only. */
   SERVICE_ROLE: z.enum(['all', 'api', 'worker']).default('all'),
+  /**
+   * `functions` checks, at boot, the settings a deployment with no always-on
+   * process and no lasting disk needs (docs/functions-profile.md): a refused
+   * boot names every one missing. Unset = no check, every 2.1 deployment as it
+   * was (PRDCT-6525).
+   */
+  DEPLOYMENT_PROFILE: z.preprocess(blankToUndefined, z.enum(['functions']).optional()),
+  /**
+   * What an exception nothing caught does: `close` (default) closes this
+   * instance's service surface with 503 until an operator restarts it; `exit`
+   * logs it and ends the process, for a host that replaces a dead instance on
+   * its own (function hosting, PRDCT-6525).
+   */
+  UNCAUGHT_EXCEPTION: z.preprocess(blankToUndefined, z.enum(['close', 'exit']).default('close')),
   /** Session/JWKS encryption secret. Auto-generated into DATA_DIR/secret when unset or empty. */
   AUTH_SECRET: optionalString(highEntropySecret(32)),
   /** Versioned API-key peppers for secret rotation: `<version>:<secret>` entries joined by `;` (e.g. `1:<historical AUTH_SECRET>;2:<new pepper>`, secrets >=32 chars). Version 1 defaults to AUTH_SECRET and, when pinned here, MUST keep the historical AUTH_SECRET-derived value or every existing key stops resolving; new keys mint under the highest version. Rotation runbook: internal/security-runbooks.md. */
@@ -230,6 +256,12 @@ const chassisEnvShape = (version: string) => ({
   HUB_HINT_COOKIE_NAME: optionalString(z.string().min(1)),
   /** Domain the hint cookie lives on (the hub sets it, tools clear it — both sides must agree). Cloud-only; unset = the hub issuer host minus its first label (account.antasphere.com → antasphere.com). Never read when EDITION=oss. */
   HUB_HINT_COOKIE_DOMAIN: optionalString(z.string().min(1)),
+  /**
+   * When the cloud edition reads the hub's fleet list: `boot` (default) waits
+   * for the first read before serving; `lazy` starts it and serves at once,
+   * the readers of the list waiting for that first read themselves (PRDCT-6525).
+   */
+  HUB_FLEET_READ: z.preprocess(blankToUndefined, z.enum(['boot', 'lazy']).default('boot')),
   /** The restricted bit on the tool itself (PRDCT-2947): `true` on the cloud edition makes this instance refuse to create an organization (`POST /workspaces` answers 403 `restricted_tool`, `/me.canCreateWorkspace` is false) and advertise `restricted: true` in discovery, so a tool that Antasphere opens to organizations one by one does not rest on the hub registry's flag alone. No effect on the self-hosted edition, where workspaces are local. */
   TOOL_RESTRICTED: booleanish.default(false),
   /** The tool's docs folder (PRDCT-4098): `nav.yml` and the PUBLIC pages it lists, answered on `GET /docs-source` and `GET /docs-source/pages/<path>`. Unset = beside the dashboard build (`/app/docs` in the image), else the workspace's root `docs/`. A folder that is not there is not a failure: the routes answer 404 and the boot logs one line. */
@@ -265,6 +297,13 @@ const chassisEnvShape = (version: string) => ({
   APPS_FILE: optionalString(z.string().min(1).max(1000)),
   /** How many workspaces ONE person may own on this instance — the cap on creating another workspace from the dashboard (the first one comes from setup). Any signed-in member who is not a guest may create one until they own this many. 0 closes workspace creation for everyone. On the cloud edition the count is Antasphere's own organization limit; only the 0 switch applies here. */
   MAX_WORKSPACES_PER_USER: numeric(z.coerce.number().int().min(0).max(1000).default(10)),
+  /**
+   * `single`: the instance holds one workspace, the one setup creates; nobody
+   * creates another and /me says so, so the dashboard offers no way to another
+   * one. `multi` (default) = 2.1's behaviour. Back to `multi` at any time
+   * (PRDCT-6525).
+   */
+  WORKSPACE_MODE: z.preprocess(blankToUndefined, z.enum(['multi', 'single']).default('multi')),
   /** General per-principal API quota: sustained requests/minute allowed to every authenticated /api/v1 principal (API key, OAuth token, session). 0 disables the general limiter. */
   API_RATE_LIMIT_PER_MINUTE: numeric(z.coerce.number().int().min(0).default(600)),
   /** Spike cap for the general API quota: max requests per principal in any 1-second burst. 0 disables burst smoothing (the per-minute window still applies). */
@@ -283,6 +322,12 @@ const chassisEnvShape = (version: string) => ({
   EMAIL_FROM: optionalString(z.string().min(3)),
   /** When set, rate limits (and later caches) are shared across replicas. */
   REDIS_URL: optionalString(z.string().min(1)),
+  /**
+   * Where rate-limit counters live. Unset = 2.1's rule: Redis when REDIS_URL is
+   * set, else this instance's memory. `postgres` shares them between instances
+   * through the app's database, with no Redis (PRDCT-6525).
+   */
+  RATE_LIMIT_STORE: z.preprocess(blankToUndefined, z.enum(['memory', 'redis', 'postgres']).optional()),
   /** File storage: local (default; DATA_DIR volume, single replica) or s3 (MinIO/AWS/R2). */
   STORAGE_DRIVER: z.preprocess(blankToUndefined, z.enum(['local', 's3']).default('local')),
   S3_BUCKET: optionalString(z.string().min(1)),
@@ -293,6 +338,19 @@ const chassisEnvShape = (version: string) => ({
   S3_SECRET_ACCESS_KEY: optionalString(z.string().min(1)),
   /** Path-style addressing — required by MinIO and most S3-compatibles. */
   S3_FORCE_PATH_STYLE: booleanish.default(true),
+  /**
+   * Where the erasure record (the tombstones a restore replays) is kept:
+   * `data-dir` (default, DATA_DIR/erasures.jsonl) or `storage`, the storage
+   * driver's bucket, for an instance whose disk does not last. A legacy file
+   * is still read when present (PRDCT-6525).
+   */
+  ERASURE_LOG_STORE: z.preprocess(blankToUndefined, z.enum(['data-dir', 'storage']).default('data-dir')),
+  /**
+   * Presigned direct-to-bucket uploads beside the streamed one (S3 driver
+   * only): the client sends the bytes to the bucket, the server checks and
+   * records them. Default false (PRDCT-6525).
+   */
+  FILES_DIRECT_UPLOAD: booleanish.default(false),
   /**
    * Trust x-forwarded-for for client IPs (rate limits, audit). The app reads
    * the RIGHTMOST hop — the one your proxy appended or set (Caddy ≥2.5
@@ -362,6 +420,71 @@ function demoSignInRefusal(env: ChassisEnv, ctx: z.RefinementCtx): void {
 }
 
 /**
+ * The functions profile's boot refusal (PRDCT-6525): on a host with no
+ * always-on process and no lasting disk, each of these is a silent loss or a
+ * boot that fails at its first request, so the profile names every one
+ * missing at once. Judged only when DEPLOYMENT_PROFILE=functions.
+ */
+export const FUNCTIONS_PROFILE_RULES: ReadonlyArray<{
+  key: ChassisEnvKey;
+  holds: (env: ChassisEnv) => boolean;
+  message: string;
+}> = [
+  {
+    key: 'SERVICE_ROLE',
+    holds: (env) => env.SERVICE_ROLE === 'api',
+    message: 'must be api: no instance polls jobs, the scheduled call runs them (jobs.runDue)'
+  },
+  {
+    key: 'AUTO_MIGRATE',
+    holds: (env) => !env.AUTO_MIGRATE,
+    message: 'must be false: the release step migrates, once, before traffic'
+  },
+  {
+    key: 'AUTH_SECRET',
+    holds: (env) => env.AUTH_SECRET !== undefined,
+    message: 'required: a secret generated into DATA_DIR differs on every instance'
+  },
+  {
+    key: 'SETUP_TOKEN',
+    holds: (env) => env.SETUP_TOKEN !== undefined,
+    message: 'required: a setup token generated into DATA_DIR differs on every instance'
+  },
+  {
+    key: 'STORAGE_DRIVER',
+    holds: (env) => env.STORAGE_DRIVER === 's3',
+    message: 'must be s3: a file written to an instance disk is lost with the instance'
+  },
+  {
+    key: 'ERASURE_LOG_STORE',
+    holds: (env) => env.ERASURE_LOG_STORE === 'storage',
+    message: 'must be storage: an erasure record written to an instance disk is lost with the instance'
+  },
+  {
+    key: 'RATE_LIMIT_STORE',
+    holds: (env) =>
+      env.RATE_LIMIT_STORE === 'postgres' ||
+      env.RATE_LIMIT_STORE === 'redis' ||
+      (env.RATE_LIMIT_STORE === undefined && env.REDIS_URL !== undefined),
+    message:
+      'must be postgres (or redis with REDIS_URL): counters in one instance memory do not limit anything'
+  }
+];
+
+function functionsProfileRefusal(env: ChassisEnv, ctx: z.RefinementCtx): void {
+  if (env.DEPLOYMENT_PROFILE !== 'functions') return;
+  for (const rule of FUNCTIONS_PROFILE_RULES) {
+    if (!rule.holds(env)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [rule.key],
+        message: `DEPLOYMENT_PROFILE=functions: ${rule.message}`
+      });
+    }
+  }
+}
+
+/**
  * What a tool adds to the environment: its own keys, where each one sits in
  * the merged schema, and its own cross-key checks. The env reference is
  * generated from the merged shape, so placement is part of the contract.
@@ -416,7 +539,26 @@ export function buildEnvSchema<TShape extends z.ZodRawShape = {}>(
     const env = value as unknown as ToolEnv<TShape>;
     extension?.refine?.(env, ctx);
     demoSignInRefusal(env, ctx);
+    functionsProfileRefusal(env, ctx);
+    if (env.FILES_DIRECT_UPLOAD && env.STORAGE_DRIVER !== 's3') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['FILES_DIRECT_UPLOAD'],
+        message: 'needs STORAGE_DRIVER=s3: a direct upload goes to a bucket'
+      });
+    }
+    if (env.RATE_LIMIT_STORE === 'redis' && env.REDIS_URL === undefined) {
+      ctx.addIssue({ code: 'custom', path: ['RATE_LIMIT_STORE'], message: 'redis needs REDIS_URL' });
+    }
     if (env.EDITION !== 'cloud') return;
+    if (env.WORKSPACE_MODE === 'single') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['WORKSPACE_MODE'],
+        message:
+          'single is for the self-hosted edition (EDITION=oss) in this version: on the cloud edition the hub decides who belongs to which workspace'
+      });
+    }
     if (env.WEBHOOKS_ALLOW_PRIVATE_NETWORKS) {
       ctx.addIssue({
         code: 'custom',

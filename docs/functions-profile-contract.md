@@ -1,0 +1,163 @@
+# The functions profile: the contract a tool codes against (chassis 2.2.0, PRDCT-6525)
+
+This file is the seam between the chassis and a tool that runs on function hosting (Vercel
+functions + Neon Postgres, nothing always on). It names the variables, the functions and the
+entry points. It lives on the branch `lane/chassis-functions` until 2.2.0 is released; every
+change to it is announced to the tab « Lane · product-template ». The long form for an operator is
+`docs/functions-profile.md` (written later in the lane).
+
+Status of each item: **fixed** (the name and shape will not move), **building** (the name is
+fixed, the behaviour is being built), **open** (may still change; asked or flagged below).
+
+## 1. Every addition is off unless set
+
+A tool that upgrades to 2.2.0 and sets none of the variables below behaves exactly as on 2.1.2.
+
+## 2. The variables
+
+| Variable              | Values (default first)               | What it does                                                                                                                                                                                                                                                                              | Status   |
+| --------------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `DATABASE_DIRECT_URL` | unset, or a Postgres URL             | The direct (unpooled) address for what holds one server session: the session advisory locks (migrations, the job install, last-owner, hub grant, connections) and the release step. `DATABASE_URL` stays the pooled one the app and the job runtime use. Unset = `DATABASE_URL` for both. | fixed    |
+| `DATABASE_POOL_MAX`   | `10`, 1 to 500                       | Connections the app's pool may hold per instance.                                                                                                                                                                                                                                         | fixed    |
+| `JOBS_POOL_MAX`       | `10`, 1 to 500                       | Connections the job runtime's own pool (pg-boss) may hold per instance.                                                                                                                                                                                                                   | fixed    |
+| `DEPLOYMENT_PROFILE`  | unset, `functions`                   | `functions` refuses the boot, naming every gap, unless: `SERVICE_ROLE=api`, `AUTO_MIGRATE=false`, `AUTH_SECRET` set, `SETUP_TOKEN` set, `STORAGE_DRIVER=s3`, `ERASURE_LOG_STORE=storage`, and rate limits shared (`RATE_LIMIT_STORE=postgres`, or Redis).                                 | fixed    |
+| `UNCAUGHT_EXCEPTION`  | `close`, `exit`                      | `exit`: an exception nothing caught is logged and the process ends (the host starts a fresh instance) instead of the instance answering 503 until restarted.                                                                                                                              | fixed    |
+| `WORKSPACE_MODE`      | `multi`, `single`                    | `single`: one workspace, see section 5. Refused with `EDITION=cloud` in 2.2.0 (open, see section 7).                                                                                                                                                                                      | building |
+| `RATE_LIMIT_STORE`    | unset, `memory`, `redis`, `postgres` | Unset = 2.1's rule (Redis when `REDIS_URL` is set, else memory). `postgres`: counters shared between instances in the app's database, no Redis.                                                                                                                                           | building |
+| `ERASURE_LOG_STORE`   | `data-dir`, `storage`                | `storage`: the erasure record goes to the storage driver's bucket instead of `DATA_DIR/erasures.jsonl` (a legacy file is still read when present).                                                                                                                                        | building |
+| `FILES_DIRECT_UPLOAD` | `false`, `true`                      | Presigned direct-to-bucket uploads beside the streamed one. Needs `STORAGE_DRIVER=s3`. Section 6.                                                                                                                                                                                         | building |
+| `HUB_FLEET_READ`      | `boot`, `lazy`                       | Cloud edition only: `lazy` starts the hub fleet read without waiting for it, so a cold start does not wait on the hub.                                                                                                                                                                    | building |
+
+Unchanged variables the profile needs set (the trial's list): `SERVICE_ROLE=api`,
+`AUTO_MIGRATE=false`, `AUTH_SECRET`, `SETUP_TOKEN`, `STORAGE_DRIVER=s3` with the `S3_*` keys,
+`DATA_DIR` under `/tmp` (only scratch is written there: upload spools), `TRUST_PROXY=true`,
+`PUBLIC_BASE_URL`.
+
+## 3. The entry points a tool writes (three files)
+
+The tool's `apps/server/src/boot.ts` keeps `boot` and adds `release` (one line each, from
+`createPlatform`):
+
+```ts
+const platform = createPlatform(theTool);
+export const boot = (source?: NodeJS.ProcessEnv, overrides?: BootOverrides) =>
+  platform.boot(source, overrides);
+export const release = (source?: NodeJS.ProcessEnv, overrides?: BootOverrides) =>
+  platform.release(source, overrides);
+```
+
+**The request function** (one boot per instance, memoised; a failed boot is not cached):
+
+```ts
+let booted: Promise<BootResult> | null = null;
+const instance = () =>
+  (booted ??= boot().catch((e) => {
+    booted = null;
+    throw e;
+  }));
+export async function fetch(request: Request): Promise<Response> {
+  return (await instance()).app.fetch(request);
+}
+```
+
+**The scheduled function** (a cron every minute; same boot, same role `api`):
+
+```ts
+export async function GET(request: Request): Promise<Response> {
+  // the tool checks its cron secret here (Vercel sends Authorization: Bearer $CRON_SECRET)
+  const report = await (await instance()).jobs.runDue({ budgetMs: 50_000 });
+  return Response.json(report);
+}
+```
+
+**The release step** (once per deploy, before traffic; a build step or a one-off command):
+
+```ts
+const report = await release(); // applies migrations, installs the job schema and queues, then closes everything
+```
+
+## 4. The functions
+
+### `platform.release(source?, overrides?): Promise<ReleaseReport>` (fixed)
+
+Runs, with `DATABASE_DIRECT_URL` when set: the migrations under the advisory lock, then the job
+runtime's install (pg-boss schema, every queue and schedule the tool declares, the runtime tables
+of section 4.3), then closes every pool and timer it opened. It serves nothing and runs no job.
+`AUTO_MIGRATE` and `SERVICE_ROLE` are ignored by it. Throws on any failure (the deploy must stop).
+
+```ts
+interface ReleaseReport {
+  migrations: { applied: number; onDisk: number }; // applied = how many this run applied
+  queues: string[]; // every queue installed, chassis and tool
+  tookMs: number;
+}
+```
+
+### `BootResult.jobs.runDue(options): Promise<RunDueReport>` (fixed)
+
+```ts
+runDue(options: { budgetMs: number; signal?: AbortSignal }): Promise<RunDueReport>;
+
+interface RunDueReport {
+  stoppedBy: 'drained' | 'budget' | 'signal';
+  crons: Array<{ queue: string; dueAt: string }>;               // the cron runs it sent (catch-up included)
+  queues: Record<string, { completed: number; failed: number }>; // what it ran, per queue
+  tookMs: number;
+}
+```
+
+In order: pg-boss's maintenance pass (expire jobs whose run timed out, archive, drop); every cron
+whose last fire time is after its last recorded run is sent ONE job (a cron missed several times
+while nothing ran runs once, not once per miss), the record advanced in the same transaction so two
+concurrent calls never send it twice; then every declared queue (the chassis' and the tool's, its
+one-off timers included) is fetched and run, each queue at its declared concurrency, until every
+queue is empty or `budgetMs` has passed or `signal` aborts. A handler that started is let finish:
+leave a margin of the longest handler (a webhook delivery's timeout) between `budgetMs` and the
+function's own maximum duration. Works in every `SERVICE_ROLE`; meant for `api`, where no poller
+runs. Do not combine it with an always-on `worker` or `all` instance (that one already fires the
+crons).
+
+### 4.3 The runtime tables (fixed)
+
+Outside the tool's migrations, in a schema of their own, `chassis_runtime`, created by the release
+step (and by `runDue` if absent): `chassis_runtime.cron_runs` (the last run of each cron) and, with
+`RATE_LIMIT_STORE=postgres`, `chassis_runtime.rate_limits`. A tool's drizzle migrations never see
+them; a tool that does not use the profile never gets them.
+
+## 5. One-workspace mode (`WORKSPACE_MODE=single`, building)
+
+Server side:
+
+- The one workspace is the one setup creates. `POST /api/v1/workspaces` is refused for everyone
+  with the existing code `workspace_creation_disabled` (403), and `/me.canCreateWorkspace` is false.
+- `/me` carries a new field `workspaceMode: 'multi' | 'single'` (absent from an older server: read
+  it as `multi`). The dashboard keys on it: no switcher, no « new workspace », no way to another
+  workspace.
+- People get in as today on the self-hosted edition: by an invitation, which in this mode can only
+  be to the one workspace. A person removed from the workspace is not let back in by the mode.
+- A boot in `single` mode on an instance that already holds more than one workspace is refused,
+  naming the count. Back to `multi` at any time: nothing to undo.
+
+## 6. Direct uploads (`FILES_DIRECT_UPLOAD=true`, building; shapes may still move)
+
+1. `POST /api/v1/files/direct-uploads` with `{ originalName, contentType, sizeBytes, sha256 }`
+   (the hex SHA-256 of the bytes): the same checks as the streamed upload (scope, size cap, the
+   priced action), answers 201 `{ url, method: 'PUT', headers, expiresAt, token }`.
+2. The client sends the bytes to `url` with exactly `headers` (the signed size, type and SHA-256
+   checksum: the bucket refuses other bytes or another size).
+3. `POST /api/v1/files/direct-uploads/complete` with `{ token }`: the server checks the object
+   (size, checksum; it re-reads and hashes it when the bucket keeps no checksum), moves it under its
+   content address, records the file and its uploader, and answers like the streamed upload
+   (`{ file, deduplicated }`).
+
+The bucket needs a CORS rule allowing `PUT` from the dashboard's origin, and a lifecycle rule
+expiring the `uploads/` prefix after a day (abandoned uploads).
+
+## 7. Open
+
+- **One-workspace mode on the cloud edition** (`EDITION=cloud`, sign-in through the hub): the hub
+  decides who belongs to which workspace, so `single` is refused there in 2.2.0. Put to Romain;
+  this section changes if he rules otherwise.
+- **The pooled address's startup parameters**: the app pool sends `statement_timeout` and
+  `idle_in_transaction_session_timeout` at connection; some transaction-mode poolers refuse unknown
+  startup parameters. Not testable without the real host; checked at the first real deploy.
