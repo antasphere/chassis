@@ -200,11 +200,20 @@ jobs:
               echo "::error::${CONTRACT}: could not read its latest tag before the publish: $TAGS"
               exit 1
             fi
+            # latest is never a pre-release: one that is was moved by an earlier
+            # run, and a re-run must not take it as its starting point.
+            case "$LATEST_BEFORE" in
+              *-*)
+                echo "::error::${CONTRACT}: latest is ${LATEST_BEFORE}, a pre-release — nothing is published"
+                exit 1
+                ;;
+            esac
             publish_one chassis-contract
             # The registry's read lags the publish: wait until it shows this
             # version under the tag, so the latest read below is fresh, not
-            # the copy from before the publish. Two minutes, then stop.
-            for _ in $(seq 1 24); do
+            # the copy from before the publish. npm processes a publish for minutes
+            # (rc.3: two and a half); ten minutes, then stop.
+            for _ in $(seq 1 120); do
               TAGS="$(npm view "$CONTRACT" dist-tags --json --prefer-online 2>/dev/null || true)"
               SEEN="$(tag_of "$DIST_TAG")"
               if [ "$SEEN" = "$VERSION" ]; then break; fi
@@ -213,7 +222,7 @@ jobs:
             echo "dist-tags of ${CONTRACT} after the first publish:"
             echo "$TAGS"
             if [ "$SEEN" != "$VERSION" ]; then
-              echo "::error::${CONTRACT}: the registry does not show ${VERSION} under ${DIST_TAG} after two minutes — the four other packages are NOT published"
+              echo "::error::${CONTRACT}: the registry does not show ${VERSION} under ${DIST_TAG} after ten minutes — the four other packages are NOT published"
               exit 1
             fi
             LATEST_AFTER="$(tag_of latest)"
