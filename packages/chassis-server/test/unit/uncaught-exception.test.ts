@@ -11,6 +11,8 @@ import { closeOnUncaughtException, createRuntimeState } from '../../src/state.js
  */
 
 const calls: string[] = [];
+/** What each registration hands back, to take every entry back at the end. */
+const registered: Array<() => void> = [];
 
 function fakeLogger(): Logger & {
   fatal: ReturnType<typeof vi.fn>;
@@ -45,8 +47,8 @@ describe('closeOnUncaughtException', () => {
   });
 
   it('registers ONE process listener for every boot, whatever its mode', () => {
-    closeOnUncaughtException(closeState, closeLogger);
-    closeOnUncaughtException(exitState, exitLogger, { mode: 'exit', exit });
+    registered.push(closeOnUncaughtException(closeState, closeLogger));
+    registered.push(closeOnUncaughtException(exitState, exitLogger, { mode: 'exit', exit }));
     expect(added()).toHaveLength(1);
   });
 
@@ -75,7 +77,7 @@ describe('closeOnUncaughtException', () => {
       throw new Error('flush refused');
     });
     const ended = vi.fn();
-    closeOnUncaughtException(state, logger, { mode: 'exit', exit: ended });
+    registered.push(closeOnUncaughtException(state, logger, { mode: 'exit', exit: ended }));
     const [listener] = added();
     (listener as (err: Error) => void)(new Error('again'));
     expect(ended).toHaveBeenCalledWith(1);
@@ -87,12 +89,23 @@ describe('closeOnUncaughtException', () => {
     const forget = closeOnUncaughtException(forgotten, forgottenLogger);
     forget();
     const kept = createRuntimeState();
-    closeOnUncaughtException(kept, fakeLogger());
+    registered.push(closeOnUncaughtException(kept, fakeLogger()));
     expect(added()).toHaveLength(1);
     const [listener] = added();
     (listener as (err: Error) => void)(new Error('after a failed boot'));
     expect(forgotten.closed).toBeNull();
     expect(forgottenLogger.error).not.toHaveBeenCalled();
     expect(kept.closed).toMatch(/uncaught exception/);
+  });
+
+  it('the last boot taken back removes the process listener, so a later crash is reported as Node reports it (PRDCT-6532)', () => {
+    // Every entry this file registered, taken back: the set empties.
+    for (const forget of registered) forget();
+    expect(added()).toHaveLength(0);
+    // A new boot brings the one listener back.
+    const forget = closeOnUncaughtException(createRuntimeState(), fakeLogger());
+    expect(added()).toHaveLength(1);
+    forget();
+    expect(added()).toHaveLength(0);
   });
 });

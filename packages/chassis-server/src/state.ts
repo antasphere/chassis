@@ -26,8 +26,16 @@ export function createRuntimeState(): RuntimeState {
 
 /** The booted replicas of this process, each told of an exception nothing caught. */
 const closeOnUncaught = new Set<(err: unknown) => void>();
-/** Whether the one process listener is registered (once per process, whatever the set holds). */
-let listening = false;
+/**
+ * The one process listener, registered while at least one boot is in the set
+ * and removed when the set empties (PRDCT-6532): a listener left behind with
+ * nothing to tell would mark every later exception as handled, so a process
+ * whose boots all failed would swallow a crash and end silently with code 0
+ * instead of Node's own report and code 1.
+ */
+const onUncaught = (err: unknown) => {
+  for (const each of closeOnUncaught) each(err);
+};
 
 /** What an exception nothing caught does to this replica (`UNCAUGHT_EXCEPTION`). */
 export interface UncaughtExceptionOptions {
@@ -83,15 +91,12 @@ export function closeOnUncaughtException(
     };
   }
   closeOnUncaught.add(close);
-  if (!listening) {
-    listening = true;
-    process.on('uncaughtException', (err) => {
-      for (const each of closeOnUncaught) each(err);
-    });
-  }
+  if (closeOnUncaught.size === 1) process.on('uncaughtException', onUncaught);
   // A boot that fails after registering takes its entry back (PRDCT-6532):
   // a retried boot never piles up the entries of the boots that failed.
   return () => {
-    closeOnUncaught.delete(close);
+    if (closeOnUncaught.delete(close) && closeOnUncaught.size === 0) {
+      process.off('uncaughtException', onUncaught);
+    }
   };
 }
