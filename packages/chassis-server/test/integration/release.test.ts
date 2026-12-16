@@ -2,8 +2,9 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import { createRequire } from 'node:module';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   APIKEY_EXPIRY_QUEUE,
   AUDIT_PURGE_QUEUE,
@@ -182,6 +183,26 @@ describe.skipIf(!host.release)('the release step (PRDCT-6525)', () => {
       S3_SECRET_ACCESS_KEY: 'release-test'
     });
     expect(await regclass(direct)).toBe('chassis_runtime.direct_upload_completions');
+  });
+
+  it('registers no poller, whatever SERVICE_ROLE says (it runs no job)', async () => {
+    // pg-boss 10 copies its manager's methods onto each instance when it is
+    // built, so the spy goes on the manager before the release builds one.
+    const Manager = createRequire(createRequire(import.meta.url).resolve('pg-boss'))('./manager.js') as {
+      prototype: { work: (...args: unknown[]) => unknown };
+    };
+    const work = vi.spyOn(Manager.prototype, 'work');
+    try {
+      const url = await createDatabase(container, 'release_no_pollers');
+      await release(url, { SERVICE_ROLE: 'all' });
+      expect(work).not.toHaveBeenCalled();
+      // The probe sees a worker's boot: the same spy, an `all` boot, pollers registered.
+      const worker = await createTestApp(url);
+      await worker.stop();
+      expect(work).toHaveBeenCalled();
+    } finally {
+      work.mockRestore();
+    }
   });
 
   it('refuses a database AHEAD of the image: the deploy stops', async () => {

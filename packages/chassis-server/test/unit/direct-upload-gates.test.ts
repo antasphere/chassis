@@ -38,7 +38,7 @@ const DECLARED = declareRouteEntitlements([
   }
 ]);
 
-function fixture(cloud: boolean) {
+function fixture(cloud: boolean, declared = DECLARED) {
   const app = new OpenAPIHono();
   const emitted: UsageEvent[] = [];
   const credits: CreditCheckRequest[] = [];
@@ -80,7 +80,7 @@ function fixture(cloud: boolean) {
       }
     : undefined;
   registerDirectUploadGates(app, {
-    declarations: DECLARED,
+    declarations: declared,
     tool: TOOL,
     entitlements: {
       check: async (_p, action) => {
@@ -157,6 +157,27 @@ describe('direct-upload gates, cloud (a metered account)', () => {
       resourceType: 'file',
       resourceId: 'file-9'
     });
+  });
+});
+
+describe('direct-upload gates, a meter that reads the request length', () => {
+  it('the completion is metered on the recorded size, never on its own small JSON body', async () => {
+    // A tool may price the streamed upload by its Content-Length (the bytes
+    // ride in that body); the completion's body is a token, so the length
+    // the hook reads there is the size the handler recorded.
+    const f = fixture(
+      true,
+      declareRouteEntitlements([
+        {
+          route: { method: 'post', path: '/files' },
+          meter: { key: 'files.upload', unit: 'bytes', quantity: declaredContentLength }
+        }
+      ])
+    );
+    const res = await f.post('/files/direct-uploads/complete', { token: 't' });
+    expect(res.status).toBe(201);
+    expect(f.emitted).toHaveLength(1);
+    expect(f.emitted[0]).toMatchObject({ actionKey: 'files.upload', quantity: 42 });
   });
 });
 

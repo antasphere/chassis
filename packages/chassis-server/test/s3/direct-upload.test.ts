@@ -299,6 +299,17 @@ describe('direct uploads through MinIO', () => {
     expect(await staging()).toEqual([]);
   });
 
+  it('the two routes keep the 1 MiB JSON cap: a larger body is refused before any handler', async () => {
+    // The streamed upload's own cap is MAX_FILE_SIZE_MB; these routes carry
+    // a token or a name, never bytes.
+    const huge = 'x'.repeat(1024 * 1024 + 1);
+    for (const path of ['/files/direct-uploads', '/files/direct-uploads/complete']) {
+      const res = await post(path, { originalName: huge, token: huge });
+      expect(res.status).toBe(413);
+      expect(((await readJson(res)) as { error: { code: string } }).error.code).toBe('payload_too_large');
+    }
+  });
+
   it('one token records one upload: a second PUT of the same bytes and a second completion are refused', async () => {
     const bytes = Buffer.from('One token, one recorded upload, however many PUTs.');
     const started = await start('once.txt', bytes);
