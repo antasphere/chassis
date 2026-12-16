@@ -66,6 +66,14 @@ The release also creates `chassis_runtime.rate_limits` when `RATE_LIMIT_STORE=po
 needs `PUBLIC_BASE_URL` and the database variables; `AUTH_SECRET` may be absent there (it
 encrypts nothing and writes nothing to `DATA_DIR`).
 
+What a failure part-way leaves: the pending migrations apply in ONE transaction (all or none);
+the job install that follows is idempotent. If the install fails, the migrations stay applied and
+the next release only installs. The release has no time limit of its own: the migration and
+install connections carry no statement timeout, and the advisory lock waits as long as another
+release holds it. A build killed by its host's time limit drops the connection, so Postgres rolls
+the migration transaction back and releases the lock. A migration set too long for the build
+window is applied outside it: run the release as a one-off command against the direct address.
+
 ## Every minute: the scheduled function
 
 The host's cron calls the scheduled function every minute; it calls
