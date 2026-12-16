@@ -188,15 +188,25 @@ jobs:
           }
           if [ -n "$DIST_TAG" ]; then
             CONTRACT="$(node -p "require('./packages/chassis-contract/package.json').name")"
-            LATEST_BEFORE="$(npm view "$CONTRACT" dist-tags.latest --prefer-online)"
+            TAGS=""
+            # One tag out of the read. The runner's npm wraps the answer in an
+            # array (`[{"latest": …}]`), a workstation's does not: both are read.
+            tag_of() {
+              printf '%s' "$TAGS" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{let t=JSON.parse(s);if(Array.isArray(t))t=t[t.length-1];process.stdout.write(String((t&&t[process.argv[1]])??""))}catch{}})' "$1"
+            }
+            TAGS="$(npm view "$CONTRACT" dist-tags --json --prefer-online)"
+            LATEST_BEFORE="$(tag_of latest)"
+            if [ -z "$LATEST_BEFORE" ]; then
+              echo "::error::${CONTRACT}: could not read its latest tag before the publish: $TAGS"
+              exit 1
+            fi
             publish_one chassis-contract
             # The registry's read lags the publish: wait until it shows this
             # version under the tag, so the latest read below is fresh, not
             # the copy from before the publish. Two minutes, then stop.
-            TAGS=""
             for _ in $(seq 1 24); do
               TAGS="$(npm view "$CONTRACT" dist-tags --json --prefer-online 2>/dev/null || true)"
-              SEEN="$(printf '%s' "$TAGS" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(String(JSON.parse(s)[process.argv[1]]??""))}catch{}})' "$DIST_TAG")"
+              SEEN="$(tag_of "$DIST_TAG")"
               if [ "$SEEN" = "$VERSION" ]; then break; fi
               sleep 5
             done
@@ -206,7 +216,7 @@ jobs:
               echo "::error::${CONTRACT}: the registry does not show ${VERSION} under ${DIST_TAG} after two minutes — the four other packages are NOT published"
               exit 1
             fi
-            LATEST_AFTER="$(printf '%s' "$TAGS" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).latest??"")))')"
+            LATEST_AFTER="$(tag_of latest)"
             if [ "$LATEST_AFTER" != "$LATEST_BEFORE" ]; then
               echo "::error::${CONTRACT}: latest moved from ${LATEST_BEFORE} to ${LATEST_AFTER} — the four other packages are NOT published"
               exit 1
