@@ -19,7 +19,9 @@ import type { Logger } from '../logger.js';
  *    the guard already knew, and never opens anything new;
  *  - an answer off the hub's contract is a failed read (the list stays);
  *  - no credential: the route is public, and the worker has no user;
- *  - the timer never holds the process open and skips while draining.
+ *  - the timer never holds the process open and skips while draining;
+ *  - `whenRead()` settles once the first read has (`HUB_FLEET_READ=lazy`
+ *    serves before it: a reader that decides on the list awaits it first).
  *  An oss boot constructs none of this.
  */
 export interface FleetOriginsDials {
@@ -75,6 +77,10 @@ export class FleetOrigins {
   private stopped = false;
   private inFlight: Promise<FleetOriginsRead> | null = null;
   private isDraining: () => boolean = () => false;
+  private settleFirstRead: () => void = () => {};
+  private readonly firstRead = new Promise<void>((resolve) => {
+    this.settleFirstRead = resolve;
+  });
   /** When the list was last read successfully; null until the first success. */
   fetchedAt: Date | null = null;
   /** The last failed read's reason; cleared by the next success. */
@@ -97,6 +103,16 @@ export class FleetOrigins {
   }
 
   /**
+   * Settles once the first read has settled, a success or a failure; never
+   * rejects, and is already settled for every later caller (PRDCT-6525). On
+   * `HUB_FLEET_READ=boot` the boot awaited that read, so it is settled before
+   * the first request; on `lazy` a reader that decides on the list awaits it.
+   */
+  whenRead(): Promise<void> {
+    return this.firstRead;
+  }
+
+  /**
    * One read, single-flight: a concurrent caller shares the one in flight.
    * On success the list is replaced whole (an origin the hub dropped is
    * dropped here); on any failure the last list stays.
@@ -105,6 +121,7 @@ export class FleetOrigins {
     if (this.inFlight) return this.inFlight;
     this.inFlight = this.read().finally(() => {
       this.inFlight = null;
+      this.settleFirstRead();
     });
     return this.inFlight;
   }

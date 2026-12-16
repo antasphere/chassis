@@ -201,3 +201,61 @@ describe('FleetOrigins', () => {
     expect(calls.length).toBe(1);
   });
 });
+
+/**
+ * `whenRead()` (HUB_FLEET_READ=lazy, PRDCT-6525): what a reader that decides
+ * on the list awaits when the boot did not wait for the first read.
+ */
+describe('FleetOrigins.whenRead', () => {
+  /** Whether the promise has settled within the next ticks: never by a timeout, by a race with an already-settled one. */
+  const settled = async (p: Promise<void>) => {
+    let done = false;
+    void p.then(() => (done = true));
+    await sleep(0);
+    return done;
+  };
+
+  it('waits for the first read and resolves once it succeeded, the list in place', async () => {
+    const { fleet } = reader(() => ({ delayMs: 80, body: GOOD }));
+    const waiting = fleet.whenRead();
+    void fleet.refresh();
+    expect(await settled(waiting)).toBe(false);
+    await waiting;
+    expect(fleet.fetchedAt).not.toBeNull();
+    expect([...fleet.get()]).toEqual(['https://crm.example.com']);
+  });
+
+  it('resolves, never rejects, once the first read failed: the list stays empty', async () => {
+    const { fleet } = reader(['network']);
+    const waiting = fleet.whenRead();
+    expect(await settled(waiting)).toBe(false);
+    const read = await fleet.refresh();
+    expect(read.ok).toBe(false);
+    await expect(waiting).resolves.toBeUndefined();
+    expect(fleet.get().size).toBe(0);
+    expect(fleet.fetchedAt).toBeNull();
+  });
+
+  it('resolves at once when the first read already settled, whatever the later reads do', async () => {
+    const { fleet } = reader([
+      { status: 200, body: GOOD },
+      { delayMs: 200, body: GOOD }
+    ]);
+    await fleet.refresh();
+    expect(await settled(fleet.whenRead())).toBe(true);
+    void fleet.refresh(); // a second read in flight does not make the wait wait again
+    expect(await settled(fleet.whenRead())).toBe(true);
+  });
+
+  it('the first read the timer makes settles it too', async () => {
+    const { fleet } = reader(() => ({ status: 200, body: GOOD }), {
+      refreshMs: 10_000,
+      retryMs: 20,
+      timeoutMs: 1000
+    });
+    fleet.start();
+    await fleet.whenRead();
+    fleet.stop();
+    expect(fleet.fetchedAt).not.toBeNull();
+  });
+});

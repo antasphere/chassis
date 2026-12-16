@@ -279,6 +279,8 @@ export class SiblingCalls implements ToolSiblings {
     person: PersonOfRequest,
     work: SiblingWork<T>
   ): Promise<SiblingCallOutcome<T>> {
+    const settling = connector.fleetSettling();
+    if (settling) await settling;
     const tool = connector.resolve(toolSlug);
     if (!tool) {
       if (!connector.fleetRead()) {

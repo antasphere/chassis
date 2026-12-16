@@ -591,10 +591,17 @@ export async function bootPlatform<
   const fleetOrigins = hub
     ? new FleetOrigins({ issuerUrl: hub.issuerUrl, logger, dials: overrides.fleetOriginsDials })
     : null;
+  // HUB_FLEET_READ=lazy (PRDCT-6525): the read starts and the boot goes on,
+  // so a cold start never waits on the hub; every reader that decides on the
+  // list (the webhook policy's three checks, the sibling connect and call)
+  // awaits the first read through `fleetRead` instead.
+  const lazyFleet = env.HUB_FLEET_READ === 'lazy';
   if (fleetOrigins) {
-    await fleetOrigins.refresh();
+    if (lazyFleet) void fleetOrigins.refresh();
+    else await fleetOrigins.refresh();
     fleetOrigins.start({ isDraining: () => state.draining });
   }
+  const fleetRead = fleetOrigins && lazyFleet ? () => fleetOrigins.whenRead() : undefined;
   const webhooks = new WebhookService({
     db: db.db,
     logger,
@@ -611,7 +618,8 @@ export async function bootPlatform<
     publicBaseUrl: env.PUBLIC_BASE_URL,
     catalog: webhookCatalog,
     dials: overrides.webhookDials,
-    fetchOptions: overrides.webhookFetch
+    fetchOptions: overrides.webhookFetch,
+    fleetRead
   });
 
   // The live user-scoped federation stack (cloud only, internal/federation.md):
@@ -746,6 +754,7 @@ export async function bootPlatform<
           grant: hubGrant,
           issuerUrl: hub.issuerUrl,
           fleet: fleetOrigins,
+          fleetWait: fleetRead,
           logger,
           timeoutMs: hubDials.tokenTimeoutMs,
           fetchImpl: overrides.siblingFetch

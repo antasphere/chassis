@@ -525,6 +525,8 @@ export class ConnectionService<TDomain = unknown> {
    */
   async connectSibling(actor: ConnectionActor, key: string): Promise<Connection> {
     const { declared, connector } = this.siblingOf(key);
+    const settling = connector.fleetSettling();
+    if (settling) await settling;
     const tool = this.siblingTool(connector, declared.toolSlug);
     const centralAccountId = await this.centralAccountOf(actor.workspaceId);
     const lock = await this.lockSource(actor.workspaceId, key);
@@ -620,6 +622,9 @@ export class ConnectionService<TDomain = unknown> {
    */
   async disconnectSibling(actor: ConnectionActor, key: string): Promise<Connection> {
     const { declared, connector } = this.siblingOf(key);
+    // Before the lock: a lazy fleet read is waited for with nothing held.
+    const settling = connector.fleetSettling();
+    if (settling) await settling;
     const lock = await this.lockSource(actor.workspaceId, key);
     try {
       const existing = await this.row(actor.workspaceId, key);
