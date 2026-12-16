@@ -62,8 +62,16 @@ interface Queryable {
  * Create the runtime tables when absent: the schema and the cron record.
  * Idempotent; serialized across instances by a transaction lock so two
  * first calls never race on the catalog.
+ *
+ * Read first: once the release made them, an app role with no right to
+ * create (DML only) must pass here, and Postgres checks the CREATE privilege
+ * before it honours `IF NOT EXISTS`.
  */
 export async function ensureRuntimeTables(pool: pg.Pool): Promise<void> {
+  const present = await pool.query<{ present: boolean }>(
+    `SELECT to_regclass('${RUNTIME_SCHEMA}.cron_runs') IS NOT NULL AS present`
+  );
+  if (present.rows[0]?.present) return;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
