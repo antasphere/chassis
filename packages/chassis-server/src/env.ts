@@ -144,13 +144,27 @@ const highEntropySecret = (min: number) =>
     });
 
 /**
+ * `sslmode=prefer|require|verify-ca` in a Postgres address, written as what
+ * pg 8 does with it: `verify-full` (pg-connection-string 2.x treats the three
+ * as aliases of it, and warns at every process start that pg 9 will not).
+ * The connection is checked exactly as before and stays checked after pg 9;
+ * the warning, which a function host logs as an error at every cold start, is
+ * gone. An address that asks for libpq's own semantics (`uselibpqcompat`), or
+ * any other mode, is left as written.
+ */
+export function pinSslMode(url: string): string {
+  if (/[?&]uselibpqcompat=/i.test(url)) return url;
+  return url.replace(/([?&]sslmode=)(prefer|require|verify-ca)(?=&|#|$)/, '$1verify-full');
+}
+
+/**
  * The generic keys, in the order the env reference lists them. `version` is
  * the TOOL's own package version: the chassis never reads a package.json, so
  * the APP_VERSION default is handed in by the tool that boots it.
  */
 const chassisEnvShape = (version: string) => ({
   /** Postgres connection string. The only required variable. */
-  DATABASE_URL: z.string().min(1, 'required — postgres://user:pass@host:5432/db'),
+  DATABASE_URL: z.string().min(1, 'required — postgres://user:pass@host:5432/db').transform(pinSslMode),
   /**
    * A DIRECT (unpooled) Postgres address, for what must hold one server session:
    * the session-level advisory locks (migrations, the job install, the
@@ -158,7 +172,9 @@ const chassisEnvShape = (version: string) => ({
    * Set it when DATABASE_URL goes through a transaction-mode pooler (PgBouncer,
    * Neon's pooled host); unset = DATABASE_URL serves both (PRDCT-6525).
    */
-  DATABASE_DIRECT_URL: optionalString(z.string().min(1)),
+  DATABASE_DIRECT_URL: optionalString(z.string().min(1)).transform((v) =>
+    v === undefined ? v : pinSslMode(v)
+  ),
   /** Connections the app's pool may hold per instance (the default keeps 2.1's ten). */
   DATABASE_POOL_MAX: numeric(z.coerce.number().int().min(1).max(500).default(10)),
   /** Connections the job runtime's own pool may hold per instance (the default keeps 2.1's ten). */

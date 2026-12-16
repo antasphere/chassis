@@ -37,6 +37,10 @@ export const RUNTIME_SCHEMA = 'chassis_runtime';
  */
 export const RUNTIME_TABLES_LOCK_KEY = 7_432_006;
 
+/** The direct uploads' completion record (files/direct-upload.ts): one recorded upload per token. */
+export const DIRECT_UPLOAD_COMPLETIONS_TABLE = 'direct_upload_completions';
+export const DIRECT_UPLOAD_COMPLETIONS_DDL = `CREATE TABLE IF NOT EXISTS ${RUNTIME_SCHEMA}.${DIRECT_UPLOAD_COMPLETIONS_TABLE} (staging_key text PRIMARY KEY, expires_at timestamptz NOT NULL)`;
+
 export interface RunDueOptions {
   /** How long the call may keep starting work, in milliseconds from the call. */
   budgetMs: number;
@@ -59,7 +63,8 @@ interface Queryable {
 }
 
 /**
- * Create the runtime tables when absent: the schema and the cron record.
+ * Create the runtime tables when absent: the schema, the cron record and
+ * the direct uploads' completion record.
  * Idempotent; serialized across instances by a transaction lock so two
  * first calls never race on the catalog.
  *
@@ -69,7 +74,8 @@ interface Queryable {
  */
 export async function ensureRuntimeTables(pool: pg.Pool): Promise<void> {
   const present = await pool.query<{ present: boolean }>(
-    `SELECT to_regclass('${RUNTIME_SCHEMA}.cron_runs') IS NOT NULL AS present`
+    `SELECT to_regclass('${RUNTIME_SCHEMA}.cron_runs') IS NOT NULL
+        AND to_regclass('${RUNTIME_SCHEMA}.${DIRECT_UPLOAD_COMPLETIONS_TABLE}') IS NOT NULL AS present`
   );
   if (present.rows[0]?.present) return;
   const client = await pool.connect();
@@ -80,6 +86,10 @@ export async function ensureRuntimeTables(pool: pg.Pool): Promise<void> {
     await client.query(
       `CREATE TABLE IF NOT EXISTS ${RUNTIME_SCHEMA}.cron_runs (queue text PRIMARY KEY, last_due_at timestamptz NOT NULL)`
     );
+    // The direct uploads' completion record, whether the switch is on or not:
+    // an empty table costs nothing, and the switch turned on later then finds
+    // it on an app role that may not create (verifier round 2).
+    await client.query(DIRECT_UPLOAD_COMPLETIONS_DDL);
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});

@@ -3,6 +3,11 @@ import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ensureRuntimeTables } from '@antasphere/chassis-server/jobs';
 import { ensureRateLimitTable } from '@antasphere/chassis-server/middleware';
+import { createDb, type DbHandle } from '@antasphere/chassis-db';
+import {
+  ensureDirectUploadCompletionsTable,
+  pgDirectUploadCompletions
+} from '@antasphere/chassis-server/files';
 import { createDatabase, startPostgres } from './helpers.js';
 
 /**
@@ -16,6 +21,7 @@ import { createDatabase, startPostgres } from './helpers.js';
 let container: StartedPostgreSqlContainer;
 let owner: pg.Pool;
 let app: pg.Pool;
+let appUrl: string;
 
 beforeAll(async () => {
   container = await startPostgres();
@@ -30,12 +36,14 @@ beforeAll(async () => {
   await owner.query(`REVOKE CREATE ON DATABASE runtime_dml_role FROM PUBLIC`);
   await owner.query(`GRANT USAGE ON SCHEMA chassis_runtime TO app_dml`);
   await owner.query(
-    `GRANT SELECT, INSERT, UPDATE, DELETE ON chassis_runtime.cron_runs, chassis_runtime.rate_limits TO app_dml`
+    `GRANT SELECT, INSERT, UPDATE, DELETE ON chassis_runtime.cron_runs, chassis_runtime.rate_limits,
+       chassis_runtime.direct_upload_completions TO app_dml`
   );
   const u = new URL(url);
   u.username = 'app_dml';
   u.password = 'app_dml_pw';
-  app = new pg.Pool({ connectionString: u.toString(), max: 2 });
+  appUrl = u.toString();
+  app = new pg.Pool({ connectionString: appUrl, max: 2 });
 }, 180_000);
 
 afterAll(async () => {
@@ -73,6 +81,56 @@ describe('the first creation, from many instances at once', () => {
         expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
       } finally {
         await Promise.all(pools.map((p) => p.end()));
+      }
+    }
+  });
+});
+
+describe("the direct uploads' completion record on Postgres, on the role that may not create", () => {
+  let handle: DbHandle;
+  beforeAll(() => {
+    handle = createDb(appUrl, {});
+  });
+  afterAll(async () => {
+    await handle?.pool.end();
+  });
+
+  it('the release made it with the runtime tables, whatever FILES_DIRECT_UPLOAD said: the lazy check passes', async () => {
+    await expect(ensureDirectUploadCompletionsTable(handle.db)).resolves.toBeUndefined();
+  });
+
+  it('claims once, refuses the replay, gives the claim back, claims again', async () => {
+    const completions = pgDirectUploadCompletions(handle.db);
+    const exp = Date.now() + 60_000;
+    expect(await completions.claim('uploads/ws/a', exp)).toBe(true);
+    expect(await completions.claim('uploads/ws/a', exp)).toBe(false);
+    await completions.release('uploads/ws/a');
+    expect(await completions.claim('uploads/ws/a', exp)).toBe(true);
+  });
+
+  it('a claim whose token expired is removed by the next claim; a live one stays', async () => {
+    const completions = pgDirectUploadCompletions(handle.db);
+    expect(await completions.claim('uploads/ws/old', Date.now() - 1_000)).toBe(true);
+    expect(await completions.claim('uploads/ws/new', Date.now() + 60_000)).toBe(true);
+    const { rows } = await owner.query<{ staging_key: string }>(
+      `SELECT staging_key FROM chassis_runtime.direct_upload_completions WHERE staging_key LIKE 'uploads/ws/%' ORDER BY 1`
+    );
+    expect(rows.map((r) => r.staging_key)).toEqual(['uploads/ws/a', 'uploads/ws/new']);
+  });
+});
+
+describe('the completion record made lazily, from many instances at once (no release ran)', () => {
+  it('ten instances creating it on a fresh database all succeed', async () => {
+    for (let round = 0; round < 5; round++) {
+      const url = await createDatabase(container, `completions_race_${round}`);
+      const handles = Array.from({ length: 10 }, () => createDb(url, {}, { max: 1 }));
+      try {
+        const results = await Promise.allSettled(
+          handles.map((h) => ensureDirectUploadCompletionsTable(h.db))
+        );
+        expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
+      } finally {
+        await Promise.all(handles.map((h) => h.pool.end()));
       }
     }
   });

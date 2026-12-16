@@ -1,7 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import type { Db, FileRow } from '@antasphere/chassis-db';
-import { RUNTIME_SCHEMA, RUNTIME_TABLES_LOCK_KEY } from '../jobs/run-due.js';
+import {
+  DIRECT_UPLOAD_COMPLETIONS_DDL,
+  DIRECT_UPLOAD_COMPLETIONS_TABLE,
+  RUNTIME_SCHEMA,
+  RUNTIME_TABLES_LOCK_KEY
+} from '../jobs/run-due.js';
 import type { Logger } from '../logger.js';
 import type { DirectUploadStorage, StorageDriver } from '../storage/driver.js';
 import type { DirectUploadClaims, DirectUploadTokens } from './direct-upload-token.js';
@@ -38,13 +43,13 @@ export interface DirectUploadCompletions {
   release(stagingKey: string): Promise<void>;
 }
 
-/** The completions' table, beside the cron record in the runtime schema. */
-export const DIRECT_UPLOAD_COMPLETIONS_TABLE = 'direct_upload_completions';
+export { DIRECT_UPLOAD_COMPLETIONS_TABLE };
 
 /**
- * Create the completions' table when absent. Read first (an app role that may
- * not create passes once the release made it), then created under the
- * runtime tables' lock.
+ * Create the completions' table when absent, for an instance no release ran
+ * on (the release makes it with the other runtime tables). Read first (an app
+ * role that may not create passes once the release made it), then created
+ * under the runtime tables' lock.
  */
 export async function ensureDirectUploadCompletionsTable(db: Db): Promise<void> {
   const present = await db.execute<{ present: boolean }>(
@@ -56,11 +61,7 @@ export async function ensureDirectUploadCompletionsTable(db: Db): Promise<void> 
   await db.transaction(async (tx) => {
     await tx.execute(sql.raw(`SELECT pg_advisory_xact_lock(${RUNTIME_TABLES_LOCK_KEY})`));
     await tx.execute(sql.raw(`CREATE SCHEMA IF NOT EXISTS ${RUNTIME_SCHEMA}`));
-    await tx.execute(
-      sql.raw(
-        `CREATE TABLE IF NOT EXISTS ${RUNTIME_SCHEMA}.${DIRECT_UPLOAD_COMPLETIONS_TABLE} (staging_key text PRIMARY KEY, expires_at timestamptz NOT NULL)`
-      )
-    );
+    await tx.execute(sql.raw(DIRECT_UPLOAD_COMPLETIONS_DDL));
   });
 }
 
@@ -193,14 +194,15 @@ export class DirectUploadService {
     if (!(await this.completions.claim(claims.stagingKey, claims.exp))) {
       throw new DirectUploadError('invalid_token', 'This upload was already completed');
     }
-    let recorded = false;
+    // Given back only when the failure came before the record was attempted:
+    // a record that failed half-way may have written its row, and a replay
+    // must not record and meter the upload a second time (fails closed: the
+    // client starts a new upload).
+    const attempt = { recording: false };
     try {
-      return await this.verifyAndRecord(claims).then((result) => {
-        recorded = true;
-        return result;
-      });
+      return await this.verifyAndRecord(claims, attempt);
     } finally {
-      if (!recorded) {
+      if (!attempt.recording) {
         await this.completions.release(claims.stagingKey).catch((err: unknown) => {
           // The claim stays: the token cannot be completed again (fails closed).
           this.logger.error({ err, key: claims.stagingKey }, 'direct upload: could not release the claim');
@@ -210,7 +212,8 @@ export class DirectUploadService {
   }
 
   private async verifyAndRecord(
-    claims: DirectUploadClaims
+    claims: DirectUploadClaims,
+    attempt: { recording: boolean }
   ): Promise<{ file: FileRow; deduplicated: boolean; claims: DirectUploadClaims }> {
     const head = await this.storage.headChecksum(claims.stagingKey);
     if (!head) {
@@ -238,6 +241,7 @@ export class DirectUploadService {
           'The uploaded bytes do not match the announced SHA-256'
         );
       }
+      attempt.recording = true;
       const { file, deduplicated } = await this.files.recordDirect({
         workspaceId: claims.workspaceId,
         createdBy: claims.userId,

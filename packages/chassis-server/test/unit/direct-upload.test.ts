@@ -135,14 +135,16 @@ function memoryCompletions(): DirectUploadCompletions & { held: Map<string, numb
   };
 }
 
-function service(bucket: FakeBucket, now = 1_000_000) {
+function service(bucket: FakeBucket, now = 1_000_000, record?: (opts: unknown) => Promise<unknown>) {
   const completions = memoryCompletions();
   const recorded: unknown[] = [];
   const files = {
-    recordDirect: async (opts: unknown) => {
-      recorded.push(opts);
-      return { file: { id: 'f1' }, deduplicated: false };
-    }
+    recordDirect:
+      record ??
+      (async (opts: unknown) => {
+        recorded.push(opts);
+        return { file: { id: 'f1' }, deduplicated: false };
+      })
   } as unknown as FileService;
   const tokens = createDirectUploadTokens(SECRET, () => now);
   return {
@@ -310,6 +312,19 @@ describe('one recorded upload per token', () => {
     await svc.complete({ token, workspaceId: WORKSPACE, userId: 'u1' });
     expect(recorded).toHaveLength(1);
     expect(completions.held.size).toBe(1);
+  });
+
+  it('a record that failed half-way keeps the claim: a replay cannot record and meter it again', async () => {
+    const bucket = fakeBucket();
+    const { svc, completions } = service(bucket, 1_000_000, async () => {
+      throw new Error('the record failed after its row');
+    });
+    const { token } = await svc.start(START);
+    await expect(svc.complete({ token, workspaceId: WORKSPACE, userId: 'u1' })).rejects.toThrow(/half|row/);
+    expect(completions.held.size).toBe(1);
+    expect(await refusal(svc.complete({ token, workspaceId: WORKSPACE, userId: 'u1' }))).toBe(
+      'invalid_token'
+    );
   });
 
   it('a token refused before the claim (another person) claims nothing', async () => {
