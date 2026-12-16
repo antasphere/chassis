@@ -100,6 +100,11 @@ beforeAll(async () => {
     req.on('end', () => {
       const url = req.url ?? '';
       received.push({ url, id: String(req.headers['webhook-id'] ?? '') });
+      if (url.startsWith('/fail')) {
+        res.statusCode = 500;
+        res.end('no');
+        return;
+      }
       if (url.startsWith('/slow')) {
         const timer = setTimeout(() => res.end('ok'), SLOW_MS);
         res.on('close', () => clearTimeout(timer));
@@ -223,6 +228,25 @@ describe('jobs.runDue on an api-role instance (PRDCT-6525)', () => {
     expect(report.queues[WEBHOOK_EVENTS_QUEUE]?.completed).toBeGreaterThanOrEqual(1);
     expect(report.queues[WEBHOOK_DELIVERIES_QUEUE]?.completed).toBeGreaterThanOrEqual(1);
     expect(received.filter((r) => r.id === eventId).map((r) => r.url)).toEqual(['/hook-run-due']);
+  });
+
+  it('a handler that throws fails its job back to pg-boss: counted as failed, waiting for its retry', async () => {
+    await createEndpoint(`${base}/fail`, ['workspace.created']);
+    const eventId = await app.webhooks.emit(app.db.db, {
+      workspaceId,
+      type: 'workspace.created',
+      data: { ownerUserId: 'u-run-due' }
+    });
+    const report = await app.jobs.runDue({ budgetMs: 20_000 });
+    expect(report.stoppedBy).toBe('drained');
+    expect(report.queues[WEBHOOK_DELIVERIES_QUEUE]).toEqual({ completed: 0, failed: 1 });
+    expect(received.filter((r) => r.id === eventId).map((r) => r.url)).toEqual(['/fail']);
+    const { rows } = await app.db.pool.query<{ state: string }>(
+      `SELECT state FROM pgboss.job WHERE name = $1 AND data->>'deliveryId' IS NOT NULL
+        ORDER BY created_on DESC LIMIT 1`,
+      [WEBHOOK_DELIVERIES_QUEUE]
+    );
+    expect(rows[0]).toEqual({ state: 'retry' });
   });
 
   it('a one-off timer due in the past runs; one due in the future does not', async () => {
