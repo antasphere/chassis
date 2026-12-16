@@ -22,7 +22,7 @@ A tool that upgrades to 2.2.0 and sets none of the variables below behaves exact
 | `JOBS_POOL_MAX`       | `10`, 1 to 500                       | Connections the job runtime's own pool (pg-boss) may hold per instance.                                                                                                                                                                                                                   | fixed    |
 | `DEPLOYMENT_PROFILE`  | unset, `functions`                   | `functions` refuses the boot, naming every gap, unless: `SERVICE_ROLE=api`, `AUTO_MIGRATE=false`, `AUTH_SECRET` set, `SETUP_TOKEN` set, `STORAGE_DRIVER=s3`, `ERASURE_LOG_STORE=storage`, and rate limits shared (`RATE_LIMIT_STORE=postgres`, or Redis).                                 | fixed    |
 | `UNCAUGHT_EXCEPTION`  | `close`, `exit`                      | `exit`: an exception nothing caught is logged and the process ends (the host starts a fresh instance) instead of the instance answering 503 until restarted.                                                                                                                              | fixed    |
-| `WORKSPACE_MODE`      | `multi`, `single`                    | `single`: one workspace, see section 5. Refused with `EDITION=cloud` in 2.2.0 (open, see section 7).                                                                                                                                                                                      | building |
+| `WORKSPACE_MODE`      | `multi`, `single`                    | `single`: one workspace, see section 5. Refused with `EDITION=cloud` in 2.2.0 (ruled, section 7).                                                                                                                                                                                         | building |
 | `RATE_LIMIT_STORE`    | unset, `memory`, `redis`, `postgres` | Unset = 2.1's rule (Redis when `REDIS_URL` is set, else memory). `postgres`: counters shared between instances in the app's database, no Redis.                                                                                                                                           | building |
 | `ERASURE_LOG_STORE`   | `data-dir`, `storage`                | `storage`: the erasure record goes to the storage driver's bucket instead of `DATA_DIR/erasures.jsonl` (a legacy file is still read when present).                                                                                                                                        | building |
 | `FILES_DIRECT_UPLOAD` | `false`, `true`                      | Presigned direct-to-bucket uploads beside the streamed one. Needs `STORAGE_DRIVER=s3`. Section 6.                                                                                                                                                                                         | building |
@@ -155,9 +155,9 @@ expiring the `uploads/` prefix after a day (abandoned uploads).
 
 ## 7. Open
 
-- **One-workspace mode on the cloud edition** (`EDITION=cloud`, sign-in through the hub): the hub
-  decides who belongs to which workspace, so `single` is refused there in 2.2.0. Put to Romain;
-  this section changes if he rules otherwise.
+- **One-workspace mode on the cloud edition** (`EDITION=cloud`, sign-in through the hub): RULED by
+  Romain on 16 December 2026: refused in 2.2.0 (the hub decides who belongs to which workspace).
+  Binding the one workspace to one hub organisation is a later task (PRDCT-6528).
 - **The pooled address's startup parameters**: the app pool sends `statement_timeout` and
   `idle_in_transaction_session_timeout` at connection; some transaction-mode poolers refuse unknown
   startup parameters. Not testable without the real host; checked at the first real deploy.
