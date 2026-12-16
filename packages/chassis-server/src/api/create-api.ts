@@ -1047,6 +1047,7 @@ export function createApiApp<
   // rule (api/workspaces.ts), so the flag never promises what the route
   // refuses. Never throws into /me: a failed read answers false.
   const creationPolicy = workspaceCreationPolicy({
+    single: env.WORKSPACE_MODE === 'single',
     maxPerUser: env.MAX_WORKSPACES_PER_USER,
     restricted: env.TOOL_RESTRICTED,
     cloud: deps.workspaceCloud
@@ -1179,6 +1180,8 @@ export function createApiApp<
           // member of this instance. cloud: true with a live hub link (their
           // next organization is created from this very state).
           canCreateWorkspace: hub ? await canCreateWorkspace(user.id, 'session', clientIp(c)) : false,
+          // One workspace or several (PRDCT-6525): every answer carries it.
+          workspaceMode: env.WORKSPACE_MODE,
           // Cloud + session extras (SL-6): the zero state is session-only
           // by construction, so only the edition gate applies here.
           ...(hubNoAccessUrl !== null ? await cloudSessionExtras(user.id, hubNoAccessUrl) : {})
@@ -1250,6 +1253,7 @@ export function createApiApp<
         canCreateWorkspace: c.get('demoPassId')
           ? false
           : await canCreateWorkspace(principal.userId, principal.via, clientIp(c)),
+        workspaceMode: env.WORKSPACE_MODE,
         // Cloud + SESSION only (SL-6): machine credentials never carry the
         // onboarding/hint-watch keys — the banner and the auto-sign-out are
         // browser concerns.
@@ -1279,6 +1283,7 @@ export function createApiApp<
     logger,
     clientIp,
     wall: creationWall,
+    single: env.WORKSPACE_MODE === 'single',
     maxPerUser: env.MAX_WORKSPACES_PER_USER,
     restricted: env.TOOL_RESTRICTED,
     cloud: deps.workspaceCloud,

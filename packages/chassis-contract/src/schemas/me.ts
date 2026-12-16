@@ -143,6 +143,15 @@ export function defineMeSchemas<TScope extends string>(scopeSchema: ScopeSchema<
      */
     canCreateWorkspace: z.boolean(),
     /**
+     * `single`: the instance holds one workspace (`WORKSPACE_MODE=single`,
+     * PRDCT-6525): nobody creates another and there is no other to switch
+     * to, so a client shows no switcher and no "new workspace" entry.
+     * `multi` otherwise. Sent by every server from chassis 2.2.0, on both
+     * editions and for every credential kind; absent from an older server's
+     * answer, where a reader takes it as `multi`.
+     */
+    workspaceMode: z.enum(['multi', 'single']).optional(),
+    /**
      * First-run welcome still owed (SL-6). CLOUD + SESSION callers ONLY —
      * absent on oss and for every machine credential. TOOL-LOCAL and
      * retry-safe semantics: true iff NO user_onboarding row with a dismissal
