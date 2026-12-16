@@ -1,9 +1,15 @@
 export {
+  type CreateJobsRuntime,
   type JobDeclaration,
+  type QueueHandler,
   type QueueOptions,
   type Jobs,
   type UsageRetry,
+  APIKEY_EXPIRY_QUEUE,
+  AUDIT_PURGE_QUEUE,
   DEFAULT_USAGE_RETRY,
+  IDEMPOTENCY_PURGE_QUEUE,
+  ORPHAN_USER_PURGE_QUEUE,
   USAGE_HELD_QUEUE,
   USAGE_QUEUE,
   PgBossUsageSink,
@@ -24,3 +30,11 @@ export {
   TimerError,
   startAfterOf
 } from './timers.js';
+export {
+  type RunDueOptions,
+  type RunDueReport,
+  RUNTIME_SCHEMA,
+  RUNTIME_TABLES_LOCK_KEY,
+  ensureRuntimeTables,
+  lastDueAt
+} from './run-due.js';

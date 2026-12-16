@@ -9,6 +9,7 @@ import type { Logger } from '../logger.js';
 import type { Auth } from '../identity/better-auth.js';
 import type { AuditService } from '../audit/service.js';
 import { parseSuperadminEmails } from '../accounts/superadmin.js';
+import { ensureRuntimeTables, runDue, type RunDueOptions, type RunDueReport } from './run-due.js';
 import { PGBOSS_SCHEMA, PgBossTimers, type TimerJob, type Timers } from './timers.js';
 
 /**
@@ -167,6 +168,41 @@ export interface CreateJobsRuntime {
    * `DATABASE_URL`.
    */
   lockUrl?: string;
+  /**
+   * `release`: the release step (`platform.release`, PRDCT-6525). pg-boss
+   * starts with its migration and nothing else (no supervision, no cron
+   * clock), the install section runs under its lock exactly as a worker
+   * boot runs it, and no poller is registered, whatever `SERVICE_ROLE` says.
+   * Default `runtime`: the role decides, as in 2.1.
+   */
+  mode?: 'runtime' | 'release';
+}
+
+/**
+ * One queue's handler, as the worker's pollers and `runDue` both run it:
+ * what to fetch (`batchSize`, `includeMetadata`), how many loops run at once
+ * (`concurrency`: pollers on a worker, parallel fetch loops in `runDue`), and
+ * the work done on a fetched batch. A throw fails the whole batch back to
+ * pg-boss's retry.
+ */
+export interface QueueHandler<TData = unknown> {
+  queue: string;
+  batchSize?: number;
+  includeMetadata?: boolean;
+  concurrency: number;
+  pollingIntervalSeconds?: number;
+  run(jobs: PgBoss.JobWithMetadata<TData>[]): Promise<void>;
+}
+
+/** The options a handler's pollers were always registered with: only what it declares. */
+function workOptionsOf(handler: QueueHandler): PgBoss.WorkOptions {
+  return {
+    ...(handler.batchSize !== undefined ? { batchSize: handler.batchSize } : {}),
+    ...(handler.includeMetadata !== undefined ? { includeMetadata: handler.includeMetadata } : {}),
+    ...(handler.pollingIntervalSeconds !== undefined
+      ? { pollingIntervalSeconds: handler.pollingIntervalSeconds }
+      : {})
+  };
 }
 
 export interface Jobs {
@@ -176,6 +212,17 @@ export interface Jobs {
   stop: () => Promise<void>;
   /** The counters boot registers on the app's /metrics registry. */
   promMetrics: Counter<string>[];
+  /** Every queue the runtime declares, chassis and tool, in install order. */
+  queues: readonly string[];
+  /**
+   * Run what is due without a poller (PRDCT-6525): pg-boss's maintenance,
+   * each cron due since its last run (once, however many runs it missed),
+   * then every queue until empty, `budgetMs` spent or `signal` aborted
+   * (`./run-due.ts`). Works in every role; meant for `api`, where no poller
+   * runs. Throws a TypeError before any work on a budget that is not a
+   * positive, finite number.
+   */
+  runDue: (options: RunDueOptions) => Promise<RunDueReport>;
 }
 
 export async function createJobs(
@@ -204,7 +251,8 @@ export async function createJobs(
   runtime: CreateJobsRuntime = {}
 ): Promise<Jobs> {
   const lockUrl = runtime.lockUrl ?? env.DATABASE_URL;
-  const isWorker = env.SERVICE_ROLE === 'all' || env.SERVICE_ROLE === 'worker';
+  const release = runtime.mode === 'release';
+  const isWorker = !release && (env.SERVICE_ROLE === 'all' || env.SERVICE_ROLE === 'worker');
   // registers: [] — boot attaches it to the app registry.
   const held = new Counter({
     name: 'usage_events_held_total',
@@ -223,14 +271,329 @@ export async function createJobs(
     // week — the pgboss tables stay bounded on a busy instance.
     archiveCompletedAfterSeconds: 3600,
     deleteAfterDays: 7,
-    ...(isWorker ? {} : { supervise: false, schedule: false, migrate: false })
+    ...(isWorker
+      ? {}
+      : release
+        ? { supervise: false, schedule: false, migrate: true }
+        : { supervise: false, schedule: false, migrate: false })
   });
   boss.on('error', (err) => logger.error({ err }, 'pg-boss error'));
 
   const retentionDays = env.AUDIT_RETENTION_DAYS;
   const orphanRetentionHours = env.ORPHAN_USER_RETENTION_HOURS;
 
-  if (isWorker) {
+  // Every queue's handler, built ONCE whatever the role (PRDCT-6525): a
+  // worker registers each as pg-boss pollers, `runDue` fetches and runs them
+  // without a poller. The order is the registration order, unchanged.
+  const handlers: QueueHandler[] = [
+    // Usage events flow through the durable queue (at-least-once); the
+    // downstream sink (no-op locally, the rail in cloud) dedupes by ULID.
+    // A downstream that takes batches (the hub poster) gets the drained
+    // batch whole; a throw fails every job of it back to the queue's retry.
+    //
+    // A batch downstream may answer an outcome naming events it HELD rather
+    // than posted (PRDCT-2644: an `occurredAt` outside the hub's window).
+    // Each is sent to the held queue, which re-drives it here after
+    // `heldDelaySeconds`, forever, as it does a retry-budget hold: a
+    // future-dated event is posted once its time has come, a stale one stays
+    // held until an operator acts. No event the hub would refuse on its date
+    // is ever posted, and none is dropped.
+    {
+      queue: USAGE_QUEUE,
+      batchSize: 50,
+      concurrency: 1,
+      run: async (jobs) => {
+        if (downstreamUsage.emitBatch) {
+          const outcome = await downstreamUsage.emitBatch(jobs.map((job) => job.data));
+          if (outcome && outcome.held.length > 0) {
+            const heldIds = new Set(outcome.held.map((h) => h.id));
+            const heldJobs = jobs.filter((job) => heldIds.has(job.data.id));
+            for (const job of heldJobs) {
+              await boss.send(USAGE_HELD_QUEUE, job.data, { singletonKey: windowHoldKey(job.data.id) });
+            }
+            logger.warn(
+              {
+                ids: heldJobs.map((job) => job.data.id),
+                reason: 'occurred_at_window',
+                retryAfterSeconds: usageRetry.heldDelaySeconds
+              },
+              'usage: events outside the hub’s occurredAt window — held, never posted, re-driven after the hold; check this instance’s clock (usage_events_held_total{reason="occurred_at_window"})'
+            );
+            // Counted once the sends are in, for the reason the held worker
+            // below gives: a send that throws fails this batch back to its
+            // retry, which would count the held events again.
+            held.inc({ reason: 'occurred_at_window' }, heldJobs.length);
+          }
+        } else {
+          for (const job of jobs) {
+            await downstreamUsage.emit(job.data);
+          }
+        }
+        logger.debug({ count: jobs.length }, 'usage events flushed');
+      }
+    } satisfies QueueHandler<UsageEvent>,
+    // The budget's end is a HOLD, never a drop (PRDCT-2635): pg-boss moves a
+    // batch that exhausted its retries here; each event is logged where an
+    // operator sees it, counted on /metrics, and re-sent to the usage queue
+    // after the hold — round after round, until the hub accepts it. An
+    // outage of a day, an older hub, a wrong secret: the usage waits.
+    //
+    // Two kinds of job land here, told apart by the singleton key: pg-boss's
+    // dead-letter copy of a batch that ran out of retries carries none, the
+    // usage worker's window hold (PRDCT-2644) carries `windowHoldKey`. A
+    // window hold was logged and counted where it was held, so it is only
+    // re-driven here: logging or counting it again would name it a
+    // retry-budget hold, which it is not.
+    {
+      queue: USAGE_HELD_QUEUE,
+      batchSize: 50,
+      includeMetadata: true,
+      concurrency: 1,
+      run: async (jobs) => {
+        const budget = jobs.filter((job) => !isWindowHoldKey(job.singletonKey));
+        if (budget.length > 0) {
+          logger.error(
+            {
+              count: budget.length,
+              ids: budget.map((job) => job.data.id),
+              retryAfterSeconds: usageRetry.heldDelaySeconds
+            },
+            'usage: events exhausted the retry budget — held, re-driven after the hold; check the hub, HUB_CLIENT_ID/HUB_CLIENT_SECRET and the instance’s registry entry (usage_events_held_total)'
+          );
+        }
+        for (const job of jobs) {
+          await boss.send(USAGE_QUEUE, job.data, {
+            ...usageSendOptions(job.data, usageRetry),
+            startAfter: usageRetry.heldDelaySeconds
+          });
+        }
+        // Counted once the re-sends are in: a re-send that throws midway
+        // fails the held batch back to its own retries, which re-send the
+        // whole batch (the hub answers duplicate for what already went) and
+        // would count it again if the count came first.
+        if (budget.length > 0) held.inc({ reason: 'retry_budget' }, budget.length);
+      }
+    } satisfies QueueHandler<UsageEvent>,
+    // Audit retention: a nightly purge keeps audit_log from growing without
+    // bound (machine reads land a row each — see audit/service.ts).
+    {
+      queue: AUDIT_PURGE_QUEUE,
+      concurrency: 1,
+      run: async () => {
+        if (retentionDays <= 0) return;
+        // Delete in bounded batches: one huge DELETE would seq-scan and blow the
+        // pool's statement_timeout on a large table (retention then silently
+        // never runs). Each batch touches at most BATCH rows (fast, index-backed
+        // by audit_log_created_idx) and loops until the tail is drained.
+        const BATCH = 5000;
+        let total = 0;
+        for (let i = 0; i < 10_000; i++) {
+          const res = await db.execute(sql`
+          DELETE FROM audit_log
+          WHERE id IN (
+            SELECT id FROM audit_log
+            WHERE created_at < now() - make_interval(days => ${retentionDays})
+            ORDER BY created_at
+            LIMIT ${BATCH}
+          )
+        `);
+          const deleted = res.rowCount ?? 0;
+          total += deleted;
+          if (deleted < BATCH) break;
+        }
+        logger.info({ retentionDays, deleted: total }, 'audit retention purge ran');
+      }
+    },
+    // API-key expiry: resolution already rejects expired keys fail-closed —
+    // this nightly sweep only normalizes them to the visible terminal state
+    // (revoked_at = expires_at). api_keys is a tiny bounded table, so one
+    // unbatched UPDATE is fine (the audit-purge batching lesson applies to
+    // unbounded tables only).
+    {
+      queue: APIKEY_EXPIRY_QUEUE,
+      concurrency: 1,
+      run: async () => {
+        const res = await db.execute(sql`
+        UPDATE api_keys
+        SET revoked_at = expires_at
+        WHERE expires_at < now() AND revoked_at IS NULL
+      `);
+        logger.info({ retired: res.rowCount ?? 0 }, 'api key expiry sweep ran');
+      }
+    },
+    // Idempotency replay rows carry a 24h TTL (a protocol constant, the
+    // Stripe convention — not an env knob), so the table can never accumulate
+    // beyond a day's create traffic: one unbatched, index-backed DELETE is
+    // fine (the audit-purge batching lesson applies to unbounded tables only).
+    {
+      queue: IDEMPOTENCY_PURGE_QUEUE,
+      concurrency: 1,
+      run: async () => {
+        const res = await db.execute(sql`
+        DELETE FROM idempotency_keys WHERE expires_at < now()
+      `);
+        logger.info({ deleted: res.rowCount ?? 0 }, 'idempotency purge ran');
+      }
+    },
+    // The tool's pollers, registered where they always were: after the
+    // chassis purges, before the orphan GC. One job per fetch (pg-boss's
+    // default batch), its payload and its key handed to the handler: a timer
+    // (`./timers.ts`) rides the same poller as a cron.
+    ...toolJobs.map((job): QueueHandler => ({
+      queue: job.queue,
+      includeMetadata: true,
+      concurrency: Math.max(1, Math.floor(job.concurrency ?? 1)),
+      ...(job.pollingIntervalSeconds !== undefined
+        ? { pollingIntervalSeconds: job.pollingIntervalSeconds }
+        : {}),
+      run: async (jobs) => {
+        for (const fetched of jobs) {
+          await job.handler((fetched.data as object | null | undefined) ?? null, {
+            id: fetched.id,
+            queue: job.queue,
+            key: fetched.singletonKey ?? null
+          });
+        }
+      }
+    })),
+    // Orphaned-user GC: setup-race losers, fail-closed SSO login strands
+    // (cloud), and any other path leave Better Auth `user` rows with NO
+    // workspace_members row — they can sign in but 401 everywhere, and they
+    // accumulate forever. Cloud makes some of them CREDENTIAL-BEARING: a
+    // fail-closed hub login strands a user + `antasphere` account row
+    // HOLDING a live encrypted offline grant (Better Auth writes tokens
+    // before the after-hook revokes the session), minted at an
+    // unauthenticated-reachable rate during a hub outage — so a hub link
+    // must NEVER protect a row from collection (that would accumulate
+    // dormant refresh families without bound).
+    //
+    // What distinguishes the LEGIT zero-membership user (the cloud operator
+    // pre-break-glass, a hub user whose last org was removed — both real
+    // dashboard users of the /me zero state) from the strand is the LIVE
+    // SESSION: the strand's was revoked by the fail-closed login; the legit
+    // user holds one. So the sweep collects zero-membership users with NO
+    // unexpired session, REGARDLESS of any provider link, plus two explicit
+    // exclusions: a live pending invitation (mid-onboarding) and the
+    // SUPERADMIN_EMAILS allowlist (the break-glass operator must survive
+    // even after their session lapses — ADR 010's "arm the allowlist"
+    // guidance, now enforced instead of advised).
+    //
+    // SAFETY INVARIANTS:
+    //  - a user with ANY membership row — even a deactivated one — is a
+    //    real member and is NEVER touched;
+    //  - ── HARD CONSTRAINT (user-scoped federation) ──────────────────────
+    //    the purge must NEVER delete an `antasphere` account row while
+    //    leaving an `origin='hub'` membership row behind: that would make
+    //    the reconciler's `no_link` branch — today unreachable for
+    //    hub-origin principals, and the one unconditional fail-open —
+    //    REACHABLE, i.e. a fail-open authorization hole. Held by
+    //    construction: the only deletion here is the WHOLE user through
+    //    Better Auth's internalAdapter.deleteUser (the exact path both GDPR
+    //    delete surfaces use), whose FK cascade removes account rows AND
+    //    membership rows together, and only ever for users the immediately
+    //    preceding re-check proved to have ZERO membership rows. Never
+    //    replace this with a partial cleanup (account rows, tokens) — whole
+    //    user or nothing.
+    {
+      queue: ORPHAN_USER_PURGE_QUEUE,
+      concurrency: 1,
+      run: async () => {
+        if (orphanRetentionHours <= 0) return; // 0 = disabled (schedule is off too)
+        const authCtx = await auth.$context;
+        // As ONE json parameter (never a JS array param — driver array
+        // serialization is not worth trusting in a deletion query).
+        const superadmins = JSON.stringify([...parseSuperadminEmails(env.SUPERADMIN_EMAILS)]);
+        const BATCH = 50;
+        let total = 0;
+        const sample: string[] = [];
+        for (let i = 0; i < 200; i++) {
+          // Candidates: zero memberships, past the grace period, NO live
+          // (unexpired) session, no LIVE pending invitation for their email —
+          // an orphan someone just re-invited is mid-onboarding, not garbage
+          // (the invitation row exists before its accept URL does, so this
+          // closes the scan-then-accept race for the invited case) — and not
+          // a superadmin-allowlisted address. The exclusions live in the
+          // query (not a JS skip): a skipped candidate would otherwise fill
+          // the batch forever and starve the real orphans behind it.
+          const res = await db.execute(sql`
+          SELECT u.id, u.email FROM "user" u
+          WHERE NOT EXISTS (
+              SELECT 1 FROM workspace_members wm WHERE wm.user_id = u.id
+            )
+            AND u.created_at < now() - make_interval(hours => ${orphanRetentionHours})
+            AND NOT EXISTS (
+              SELECT 1 FROM session s WHERE s.user_id = u.id AND s.expires_at > now()
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM invitations inv
+              WHERE lower(inv.email) = lower(u.email)
+                AND inv.accepted_at IS NULL
+                AND inv.revoked_at IS NULL
+                AND inv.expires_at > now()
+            )
+            -- BG-2: the allowlist protects exactly what break-glass ACCEPTS —
+            -- a VERIFIED allowlisted address. An unverified squat of an
+            -- allowlisted email is no operator and gets no shelter.
+            AND NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements_text(${superadmins}::jsonb) AS sa(email)
+              WHERE sa.email = lower(u.email) AND u.email_verified
+            )
+            -- CLOUD-3: the setup operator (instance_settings.operator_user_id)
+            -- is NEVER an orphan — on cloud they hold no membership by
+            -- design, and deleting them loses the only local credential and
+            -- the only break-glass identity. Durable, allowlist or not.
+            AND u.id IS DISTINCT FROM (SELECT operator_user_id FROM instance_settings LIMIT 1)
+          LIMIT ${BATCH}
+        `);
+          const rows = res.rows as unknown as Array<{ id: string; email: string }>;
+          if (rows.length === 0) break;
+          let progressed = 0;
+          for (const row of rows) {
+            // Final re-check immediately before the delete: a membership OR a
+            // live session (the user signing in mid-sweep) can appear between
+            // the candidate scan and here — either one disqualifies.
+            const still = await db.execute(sql`
+            SELECT 1 FROM workspace_members WHERE user_id = ${row.id}
+            UNION ALL
+            SELECT 1 FROM session WHERE user_id = ${row.id} AND expires_at > now()
+            LIMIT 1
+          `);
+            if ((still.rows?.length ?? 0) > 0) continue;
+            try {
+              await authCtx.internalAdapter.deleteUser(row.id);
+              await authCtx.internalAdapter.deleteUserSessions(row.id);
+              total += 1;
+              progressed += 1;
+              if (sample.length < 20) sample.push(row.email);
+            } catch (err) {
+              // Skip and keep sweeping: a failed delete (e.g. the 0009
+              // last-owner trigger backstopping the pathological race where
+              // the user gained a sole-owner membership mid-sweep) aborts
+              // THIS user only.
+              logger.warn({ err, userId: row.id }, 'orphan purge: skipping user (delete failed)');
+            }
+          }
+          if (rows.length < BATCH) break;
+          if (progressed === 0) break; // every candidate failed/was skipped — no hot loop
+        }
+        if (total > 0) {
+          // INSTANCE-attributed system row (workspace_id NULL, ADR 014):
+          // orphans belong to no workspace, so no workspace's audit trail is
+          // the honest home — the row is an operator-level record.
+          await audit.write({
+            workspaceId: null,
+            principal: null, // → actorVia 'system'
+            action: 'user.orphan_purge',
+            resourceType: 'user',
+            metadata: { deleted: total, retentionHours: orphanRetentionHours, sample }
+          });
+        }
+        logger.info({ retentionHours: orphanRetentionHours, deleted: total }, 'orphan user purge ran');
+      }
+    }
+  ];
+
+  if (isWorker || release) {
     // The install section — pg-boss schema (start) + queue partitions
     // (createQueue) + nightly schedules — is one-time DDL and runs under the
     // install advisory lock so concurrent fresh-DB boots serialize instead
@@ -302,296 +665,20 @@ export async function createJobs(
       }
     });
 
-    // Usage events flow through the durable queue (at-least-once); the
-    // downstream sink (no-op locally, the rail in cloud) dedupes by ULID.
-    // A downstream that takes batches (the hub poster) gets the drained
-    // batch whole; a throw fails every job of it back to the queue's retry.
-    //
-    // A batch downstream may answer an outcome naming events it HELD rather
-    // than posted (PRDCT-2644: an `occurredAt` outside the hub's window).
-    // Each is sent to the held queue, which re-drives it here after
-    // `heldDelaySeconds`, forever, as it does a retry-budget hold: a
-    // future-dated event is posted once its time has come, a stale one stays
-    // held until an operator acts. No event the hub would refuse on its date
-    // is ever posted, and none is dropped.
-    await boss.work<UsageEvent>(USAGE_QUEUE, { batchSize: 50 }, async (jobs) => {
-      if (downstreamUsage.emitBatch) {
-        const outcome = await downstreamUsage.emitBatch(jobs.map((job) => job.data));
-        if (outcome && outcome.held.length > 0) {
-          const heldIds = new Set(outcome.held.map((h) => h.id));
-          const heldJobs = jobs.filter((job) => heldIds.has(job.data.id));
-          for (const job of heldJobs) {
-            await boss.send(USAGE_HELD_QUEUE, job.data, { singletonKey: windowHoldKey(job.data.id) });
-          }
-          logger.warn(
-            {
-              ids: heldJobs.map((job) => job.data.id),
-              reason: 'occurred_at_window',
-              retryAfterSeconds: usageRetry.heldDelaySeconds
-            },
-            'usage: events outside the hub’s occurredAt window — held, never posted, re-driven after the hold; check this instance’s clock (usage_events_held_total{reason="occurred_at_window"})'
+    // The pollers, registered AFTER the install lock is released, in the
+    // list's order, with the options each always had; a release step
+    // installs and registers nothing.
+    if (isWorker) {
+      for (const handler of handlers) {
+        for (let i = 0; i < handler.concurrency; i++) {
+          await boss.work(
+            handler.queue,
+            workOptionsOf(handler),
+            handler.run as unknown as PgBoss.WorkHandler<object>
           );
-          // Counted once the sends are in, for the reason the held worker
-          // below gives: a send that throws fails this batch back to its
-          // retry, which would count the held events again.
-          held.inc({ reason: 'occurred_at_window' }, heldJobs.length);
         }
-      } else {
-        for (const job of jobs) {
-          await downstreamUsage.emit(job.data);
-        }
-      }
-      logger.debug({ count: jobs.length }, 'usage events flushed');
-    });
-
-    // The budget's end is a HOLD, never a drop (PRDCT-2635): pg-boss moves a
-    // batch that exhausted its retries here; each event is logged where an
-    // operator sees it, counted on /metrics, and re-sent to the usage queue
-    // after the hold — round after round, until the hub accepts it. An
-    // outage of a day, an older hub, a wrong secret: the usage waits.
-    //
-    // Two kinds of job land here, told apart by the singleton key: pg-boss's
-    // dead-letter copy of a batch that ran out of retries carries none, the
-    // usage worker's window hold (PRDCT-2644) carries `windowHoldKey`. A
-    // window hold was logged and counted where it was held, so it is only
-    // re-driven here: logging or counting it again would name it a
-    // retry-budget hold, which it is not.
-    await boss.work<UsageEvent>(USAGE_HELD_QUEUE, { batchSize: 50, includeMetadata: true }, async (jobs) => {
-      const budget = jobs.filter((job) => !isWindowHoldKey(job.singletonKey));
-      if (budget.length > 0) {
-        logger.error(
-          {
-            count: budget.length,
-            ids: budget.map((job) => job.data.id),
-            retryAfterSeconds: usageRetry.heldDelaySeconds
-          },
-          'usage: events exhausted the retry budget — held, re-driven after the hold; check the hub, HUB_CLIENT_ID/HUB_CLIENT_SECRET and the instance’s registry entry (usage_events_held_total)'
-        );
-      }
-      for (const job of jobs) {
-        await boss.send(USAGE_QUEUE, job.data, {
-          ...usageSendOptions(job.data, usageRetry),
-          startAfter: usageRetry.heldDelaySeconds
-        });
-      }
-      // Counted once the re-sends are in: a re-send that throws midway
-      // fails the held batch back to its own retries, which re-send the
-      // whole batch (the hub answers duplicate for what already went) and
-      // would count it again if the count came first.
-      if (budget.length > 0) held.inc({ reason: 'retry_budget' }, budget.length);
-    });
-
-    // Audit retention: a nightly purge keeps audit_log from growing without
-    // bound (machine reads land a row each — see audit/service.ts).
-    await boss.work(AUDIT_PURGE_QUEUE, async () => {
-      if (retentionDays <= 0) return;
-      // Delete in bounded batches: one huge DELETE would seq-scan and blow the
-      // pool's statement_timeout on a large table (retention then silently
-      // never runs). Each batch touches at most BATCH rows (fast, index-backed
-      // by audit_log_created_idx) and loops until the tail is drained.
-      const BATCH = 5000;
-      let total = 0;
-      for (let i = 0; i < 10_000; i++) {
-        const res = await db.execute(sql`
-          DELETE FROM audit_log
-          WHERE id IN (
-            SELECT id FROM audit_log
-            WHERE created_at < now() - make_interval(days => ${retentionDays})
-            ORDER BY created_at
-            LIMIT ${BATCH}
-          )
-        `);
-        const deleted = res.rowCount ?? 0;
-        total += deleted;
-        if (deleted < BATCH) break;
-      }
-      logger.info({ retentionDays, deleted: total }, 'audit retention purge ran');
-    });
-
-    // API-key expiry: resolution already rejects expired keys fail-closed —
-    // this nightly sweep only normalizes them to the visible terminal state
-    // (revoked_at = expires_at). api_keys is a tiny bounded table, so one
-    // unbatched UPDATE is fine (the audit-purge batching lesson applies to
-    // unbounded tables only).
-    await boss.work(APIKEY_EXPIRY_QUEUE, async () => {
-      const res = await db.execute(sql`
-        UPDATE api_keys
-        SET revoked_at = expires_at
-        WHERE expires_at < now() AND revoked_at IS NULL
-      `);
-      logger.info({ retired: res.rowCount ?? 0 }, 'api key expiry sweep ran');
-    });
-
-    // Idempotency replay rows carry a 24h TTL (a protocol constant, the
-    // Stripe convention — not an env knob), so the table can never accumulate
-    // beyond a day's create traffic: one unbatched, index-backed DELETE is
-    // fine (the audit-purge batching lesson applies to unbounded tables only).
-    await boss.work(IDEMPOTENCY_PURGE_QUEUE, async () => {
-      const res = await db.execute(sql`
-        DELETE FROM idempotency_keys WHERE expires_at < now()
-      `);
-      logger.info({ deleted: res.rowCount ?? 0 }, 'idempotency purge ran');
-    });
-
-    // The tool's pollers, registered where they always were: after the
-    // chassis purges, before the orphan GC. One job per fetch (pg-boss's
-    // default batch), its payload and its key handed to the handler: a timer
-    // (`./timers.ts`) rides the same poller as a cron.
-    for (const job of toolJobs) {
-      const pollers = Math.max(1, Math.floor(job.concurrency ?? 1));
-      for (let i = 0; i < pollers; i++) {
-        await boss.work<object>(
-          job.queue,
-          {
-            includeMetadata: true,
-            ...(job.pollingIntervalSeconds !== undefined
-              ? { pollingIntervalSeconds: job.pollingIntervalSeconds }
-              : {})
-          },
-          async (jobs) => {
-            for (const fetched of jobs) {
-              await job.handler(fetched.data ?? null, {
-                id: fetched.id,
-                queue: job.queue,
-                key: fetched.singletonKey ?? null
-              });
-            }
-          }
-        );
       }
     }
-
-    // Orphaned-user GC: setup-race losers, fail-closed SSO login strands
-    // (cloud), and any other path leave Better Auth `user` rows with NO
-    // workspace_members row — they can sign in but 401 everywhere, and they
-    // accumulate forever. Cloud makes some of them CREDENTIAL-BEARING: a
-    // fail-closed hub login strands a user + `antasphere` account row
-    // HOLDING a live encrypted offline grant (Better Auth writes tokens
-    // before the after-hook revokes the session), minted at an
-    // unauthenticated-reachable rate during a hub outage — so a hub link
-    // must NEVER protect a row from collection (that would accumulate
-    // dormant refresh families without bound).
-    //
-    // What distinguishes the LEGIT zero-membership user (the cloud operator
-    // pre-break-glass, a hub user whose last org was removed — both real
-    // dashboard users of the /me zero state) from the strand is the LIVE
-    // SESSION: the strand's was revoked by the fail-closed login; the legit
-    // user holds one. So the sweep collects zero-membership users with NO
-    // unexpired session, REGARDLESS of any provider link, plus two explicit
-    // exclusions: a live pending invitation (mid-onboarding) and the
-    // SUPERADMIN_EMAILS allowlist (the break-glass operator must survive
-    // even after their session lapses — ADR 010's "arm the allowlist"
-    // guidance, now enforced instead of advised).
-    //
-    // SAFETY INVARIANTS:
-    //  - a user with ANY membership row — even a deactivated one — is a
-    //    real member and is NEVER touched;
-    //  - ── HARD CONSTRAINT (user-scoped federation) ──────────────────────
-    //    the purge must NEVER delete an `antasphere` account row while
-    //    leaving an `origin='hub'` membership row behind: that would make
-    //    the reconciler's `no_link` branch — today unreachable for
-    //    hub-origin principals, and the one unconditional fail-open —
-    //    REACHABLE, i.e. a fail-open authorization hole. Held by
-    //    construction: the only deletion here is the WHOLE user through
-    //    Better Auth's internalAdapter.deleteUser (the exact path both GDPR
-    //    delete surfaces use), whose FK cascade removes account rows AND
-    //    membership rows together, and only ever for users the immediately
-    //    preceding re-check proved to have ZERO membership rows. Never
-    //    replace this with a partial cleanup (account rows, tokens) — whole
-    //    user or nothing.
-    await boss.work(ORPHAN_USER_PURGE_QUEUE, async () => {
-      if (orphanRetentionHours <= 0) return; // 0 = disabled (schedule is off too)
-      const authCtx = await auth.$context;
-      // As ONE json parameter (never a JS array param — driver array
-      // serialization is not worth trusting in a deletion query).
-      const superadmins = JSON.stringify([...parseSuperadminEmails(env.SUPERADMIN_EMAILS)]);
-      const BATCH = 50;
-      let total = 0;
-      const sample: string[] = [];
-      for (let i = 0; i < 200; i++) {
-        // Candidates: zero memberships, past the grace period, NO live
-        // (unexpired) session, no LIVE pending invitation for their email —
-        // an orphan someone just re-invited is mid-onboarding, not garbage
-        // (the invitation row exists before its accept URL does, so this
-        // closes the scan-then-accept race for the invited case) — and not
-        // a superadmin-allowlisted address. The exclusions live in the
-        // query (not a JS skip): a skipped candidate would otherwise fill
-        // the batch forever and starve the real orphans behind it.
-        const res = await db.execute(sql`
-          SELECT u.id, u.email FROM "user" u
-          WHERE NOT EXISTS (
-              SELECT 1 FROM workspace_members wm WHERE wm.user_id = u.id
-            )
-            AND u.created_at < now() - make_interval(hours => ${orphanRetentionHours})
-            AND NOT EXISTS (
-              SELECT 1 FROM session s WHERE s.user_id = u.id AND s.expires_at > now()
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM invitations inv
-              WHERE lower(inv.email) = lower(u.email)
-                AND inv.accepted_at IS NULL
-                AND inv.revoked_at IS NULL
-                AND inv.expires_at > now()
-            )
-            -- BG-2: the allowlist protects exactly what break-glass ACCEPTS —
-            -- a VERIFIED allowlisted address. An unverified squat of an
-            -- allowlisted email is no operator and gets no shelter.
-            AND NOT EXISTS (
-              SELECT 1 FROM jsonb_array_elements_text(${superadmins}::jsonb) AS sa(email)
-              WHERE sa.email = lower(u.email) AND u.email_verified
-            )
-            -- CLOUD-3: the setup operator (instance_settings.operator_user_id)
-            -- is NEVER an orphan — on cloud they hold no membership by
-            -- design, and deleting them loses the only local credential and
-            -- the only break-glass identity. Durable, allowlist or not.
-            AND u.id IS DISTINCT FROM (SELECT operator_user_id FROM instance_settings LIMIT 1)
-          LIMIT ${BATCH}
-        `);
-        const rows = res.rows as unknown as Array<{ id: string; email: string }>;
-        if (rows.length === 0) break;
-        let progressed = 0;
-        for (const row of rows) {
-          // Final re-check immediately before the delete: a membership OR a
-          // live session (the user signing in mid-sweep) can appear between
-          // the candidate scan and here — either one disqualifies.
-          const still = await db.execute(sql`
-            SELECT 1 FROM workspace_members WHERE user_id = ${row.id}
-            UNION ALL
-            SELECT 1 FROM session WHERE user_id = ${row.id} AND expires_at > now()
-            LIMIT 1
-          `);
-          if ((still.rows?.length ?? 0) > 0) continue;
-          try {
-            await authCtx.internalAdapter.deleteUser(row.id);
-            await authCtx.internalAdapter.deleteUserSessions(row.id);
-            total += 1;
-            progressed += 1;
-            if (sample.length < 20) sample.push(row.email);
-          } catch (err) {
-            // Skip and keep sweeping: a failed delete (e.g. the 0009
-            // last-owner trigger backstopping the pathological race where
-            // the user gained a sole-owner membership mid-sweep) aborts
-            // THIS user only.
-            logger.warn({ err, userId: row.id }, 'orphan purge: skipping user (delete failed)');
-          }
-        }
-        if (rows.length < BATCH) break;
-        if (progressed === 0) break; // every candidate failed/was skipped — no hot loop
-      }
-      if (total > 0) {
-        // INSTANCE-attributed system row (workspace_id NULL, ADR 014):
-        // orphans belong to no workspace, so no workspace's audit trail is
-        // the honest home — the row is an operator-level record.
-        await audit.write({
-          workspaceId: null,
-          principal: null, // → actorVia 'system'
-          action: 'user.orphan_purge',
-          resourceType: 'user',
-          metadata: { deleted: total, retentionHours: orphanRetentionHours, sample }
-        });
-      }
-      logger.info({ retentionHours: orphanRetentionHours, deleted: total }, 'orphan user purge ran');
-    });
   } else {
     // api role: migrate:false start() runs no DDL and creates no queues — it
     // only verifies the pgboss schema exists ('pg-boss is not installed' on a
@@ -600,13 +687,32 @@ export async function createJobs(
     await boss.start();
   }
 
+  // The runtime tables, once per instance; a failed creation is tried again at the next call.
+  let tables: Promise<void> | null = null;
+  const ensureTables = () =>
+    (tables ??= ensureRuntimeTables(pool).catch((err: unknown) => {
+      tables = null;
+      throw err;
+    }));
+
   return {
     boss,
     timers: new PgBossTimers(boss, pool, logger),
     stop: async () => {
       await boss.stop({ graceful: true, wait: true });
     },
-    promMetrics: [held]
+    promMetrics: [held],
+    // The install section's order (above).
+    queues: [
+      USAGE_HELD_QUEUE,
+      USAGE_QUEUE,
+      AUDIT_PURGE_QUEUE,
+      APIKEY_EXPIRY_QUEUE,
+      IDEMPOTENCY_PURGE_QUEUE,
+      ...toolJobs.map((job) => job.queue),
+      ORPHAN_USER_PURGE_QUEUE
+    ],
+    runDue: (options) => runDue({ boss, pool, handlers, logger, ensureTables }, options)
   };
 }
 
