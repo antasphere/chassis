@@ -113,6 +113,10 @@ nothing.
   cron's installation once, at once (a nightly purge, for instance, runs at the first call).
 - **A failed boot retried**: from 2.2.0 a boot that throws closes every pool and connection it had
   opened, so the request function may retry it on the next request.
+- **An invalid environment ends the process**: a missing or invalid variable (a gap of the
+  functions profile included) prints the table of problems and exits 1, in the request function and
+  in the release alike, as in 2.1; the host then reports the function as failed. Only a new deploy
+  mends it, so nothing retries it.
 - **The lazy fleet read** makes one extra read of the hub's fleet list about a minute after a cold
   start.
 - **The Postgres rate-limit store** uses named prepared statements through the pooled address.

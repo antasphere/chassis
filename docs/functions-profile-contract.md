@@ -79,6 +79,14 @@ export async function GET(request: Request): Promise<Response> {
 const report = await release(); // applies migrations, installs the job schema and queues, then closes everything
 ```
 
+**An invalid environment ends the process, by design (ruled 16 December 2026).** A missing or
+invalid variable, a `DEPLOYMENT_PROFILE=functions` gap included, prints the table of every problem
+on stderr and exits with code 1, in `boot()` and in `release()` alike, exactly as in 2.1. It is the
+one failure that never throws: a configuration error is the same at every retry and only a new
+deploy mends it, so the instance ends and the host reports the function as failed (Vercel answers
+its own 500, not the entry's). Every other failure of a boot throws, closes what it opened, and is
+retried by the next request.
+
 ## 4. The functions
 
 ### `platform.release(source?, overrides?): Promise<ReleaseReport>` (fixed)
@@ -87,6 +95,7 @@ Runs, with `DATABASE_DIRECT_URL` when set: the migrations under the advisory loc
 runtime's install (pg-boss schema, every queue and schedule the tool declares, the runtime tables
 of section 4.3), then closes every pool and timer it opened. It serves nothing and runs no job.
 `AUTO_MIGRATE` and `SERVICE_ROLE` are ignored by it. Throws on any failure (the deploy must stop),
+except an invalid environment (below),
 a database AHEAD of the image included. It creates `chassis_runtime.rate_limits` too when
 `RATE_LIMIT_STORE=postgres`. `AUTH_SECRET` may be unset where the release runs (it encrypts
 nothing and writes nothing to `DATA_DIR`).
