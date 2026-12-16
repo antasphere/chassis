@@ -97,8 +97,10 @@ of section 4.3), then closes every pool and timer it opened. It serves nothing a
 `AUTO_MIGRATE` and `SERVICE_ROLE` are ignored by it. Throws on any failure (the deploy must stop),
 except an invalid environment (below),
 a database AHEAD of the image included. It creates `chassis_runtime.rate_limits` too when
-`RATE_LIMIT_STORE=postgres`. `AUTH_SECRET` may be unset where the release runs (it encrypts
-nothing and writes nothing to `DATA_DIR`).
+`RATE_LIMIT_STORE=postgres`, and `chassis_runtime.direct_upload_completions` when
+`FILES_DIRECT_UPLOAD=true`. It parses the same environment as the boot: with
+`DEPLOYMENT_PROFILE=functions` set, `AUTH_SECRET` is required there too (without the profile it may
+be unset: the release encrypts nothing and writes nothing to `DATA_DIR`).
 
 ```ts
 interface ReleaseReport {
@@ -139,9 +141,12 @@ crons).
 ### 4.3 The runtime tables (fixed)
 
 Outside the tool's migrations, in a schema of their own, `chassis_runtime`, created by the release
-step (and by `runDue` if absent): `chassis_runtime.cron_runs` (the last run of each cron) and, with
-`RATE_LIMIT_STORE=postgres`, `chassis_runtime.rate_limits`. A tool's drizzle migrations never see
-them; a tool that does not use the profile never gets them.
+step (and by `runDue` if absent): `chassis_runtime.cron_runs` (the last run of each cron); with
+`RATE_LIMIT_STORE=postgres`, `chassis_runtime.rate_limits`; with `FILES_DIRECT_UPLOAD=true`,
+`chassis_runtime.direct_upload_completions` (one recorded upload per completion token: a second
+completion of the same token answers 400 `invalid_token`). A tool's drizzle migrations never see
+them; a tool that does not use the profile never gets them. Each is read before it is created, so
+an app role with no right to create passes once the release made them (fixed in rc.2).
 
 ## 5. One-workspace mode (`WORKSPACE_MODE=single`, fixed)
 

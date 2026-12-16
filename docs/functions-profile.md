@@ -62,9 +62,16 @@ everything it opened. It uses `DATABASE_DIRECT_URL` when set. It throws on any f
 must stop there. A request function started on a database the release never ran on refuses to
 boot: migrations pending, or "pg-boss is not installed".
 
-The release also creates `chassis_runtime.rate_limits` when `RATE_LIMIT_STORE=postgres`. It
-needs `PUBLIC_BASE_URL` and the database variables; `AUTH_SECRET` may be absent there (it
-encrypts nothing and writes nothing to `DATA_DIR`).
+The release also creates `chassis_runtime.rate_limits` when `RATE_LIMIT_STORE=postgres`, and
+`chassis_runtime.direct_upload_completions` when `FILES_DIRECT_UPLOAD=true`. It reads the same
+environment as the request function and refuses the same way: give it that environment. (Outside
+the profile, `AUTH_SECRET` may be absent where the release runs: it encrypts nothing and writes
+nothing to `DATA_DIR`. With `DEPLOYMENT_PROFILE=functions` set, the profile's checks apply and
+`AUTH_SECRET` is required.)
+
+The app may run on a database role that cannot create anything: the release creates every runtime
+table with the owner's rights, and the request function only reads and writes them. Grant that role
+`USAGE` on the schema `chassis_runtime` and `SELECT, INSERT, UPDATE, DELETE` on its tables.
 
 What a failure part-way leaves: the pending migrations apply in ONE transaction (all or none);
 the job install that follows is idempotent. If the install fails, the migrations stay applied and
@@ -103,8 +110,9 @@ build it ships with and the page stays blank. Only the hashed assets are static.
 
 `WORKSPACE_MODE=single`: the workspace setup creates is the only one. Creating another is refused
 (`workspace_creation_disabled`), `/me` says `workspaceMode: 'single'` and the dashboard shows no
-switcher and no « new workspace ». People join by invitation to that workspace, as on any
-self-hosted instance; there is no automatic join. A boot on a database that already holds more
+switcher and no « new workspace ». Everyone who can sign in is a member of that workspace: on a
+self-hosted instance an account exists only through setup (the owner) or through an invitation to
+it, so nobody is left outside it and nobody has a second one to go to. A boot on a database that already holds more
 than one workspace is refused, naming the count. Going back to `multi` undoes nothing and needs
 nothing.
 
