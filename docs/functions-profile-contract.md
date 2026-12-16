@@ -4,7 +4,7 @@ This file is the seam between the chassis and a tool that runs on function hosti
 functions + Neon Postgres, nothing always on). It names the variables, the functions and the
 entry points. It lives on the branch `lane/chassis-functions` until 2.2.0 is released; every
 change to it is announced to the tab « Lane · product-template ». The long form for an operator is
-`docs/functions-profile.md` (written later in the lane).
+`docs/functions-profile.md`.
 
 Status: every item below is **fixed** and built on the branch (all three builders merged, the
 chassis gates green on `b92172a`, 16 December 2026). Only section 7 stays open: what needs the real
