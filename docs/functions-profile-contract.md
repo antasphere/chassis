@@ -6,8 +6,9 @@ entry points. It lives on the branch `lane/chassis-functions` until 2.2.0 is rel
 change to it is announced to the tab « Lane · product-template ». The long form for an operator is
 `docs/functions-profile.md` (written later in the lane).
 
-Status of each item: **fixed** (the name and shape will not move), **building** (the name is
-fixed, the behaviour is being built), **open** (may still change; asked or flagged below).
+Status: every item below is **fixed** and built on the branch (all three builders merged, the
+chassis gates green on `b92172a`, 16 December 2026). Only section 7 stays open: what needs the real
+host to check.
 
 ## 1. Every addition is off unless set
 
@@ -48,7 +49,7 @@ export const release = (source?: NodeJS.ProcessEnv, overrides?: BootOverrides) =
 
 **The request function** (one boot per instance, memoised; a failed boot is not cached, and from
 2.2.0 a failed boot closes every pool and connection it had opened before it throws, PRDCT-6532,
-building, so retrying on the next request leaks nothing):
+so retrying on the next request leaks nothing):
 
 ```ts
 let booted: Promise<BootResult> | null = null;
@@ -85,7 +86,10 @@ const report = await release(); // applies migrations, installs the job schema a
 Runs, with `DATABASE_DIRECT_URL` when set: the migrations under the advisory lock, then the job
 runtime's install (pg-boss schema, every queue and schedule the tool declares, the runtime tables
 of section 4.3), then closes every pool and timer it opened. It serves nothing and runs no job.
-`AUTO_MIGRATE` and `SERVICE_ROLE` are ignored by it. Throws on any failure (the deploy must stop).
+`AUTO_MIGRATE` and `SERVICE_ROLE` are ignored by it. Throws on any failure (the deploy must stop),
+a database AHEAD of the image included. It creates `chassis_runtime.rate_limits` too when
+`RATE_LIMIT_STORE=postgres`. `AUTH_SECRET` may be unset where the release runs (it encrypts
+nothing and writes nothing to `DATA_DIR`).
 
 ```ts
 interface ReleaseReport {
@@ -107,6 +111,10 @@ interface RunDueReport {
   tookMs: number;
 }
 ```
+
+`queues` names only the queues the call ran something on. `budgetMs` must be a positive, finite
+number (a `TypeError` before any work otherwise). The maintenance pass and the due crons run even
+when the budget is already spent; only the drain stops on it.
 
 In order: pg-boss's maintenance pass (expire jobs whose run timed out, archive, drop); every cron
 whose last fire time is after its last recorded run is sent ONE job (a cron missed several times
