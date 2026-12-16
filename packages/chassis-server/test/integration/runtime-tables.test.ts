@@ -60,3 +60,20 @@ describe('the runtime tables on a role that may not create', () => {
     await expect(ensureRateLimitTable(app)).resolves.toBeUndefined();
   });
 });
+
+describe('the first creation, from many instances at once', () => {
+  it('ten instances creating the runtime tables on a fresh database all succeed (the lock serializes them)', async () => {
+    // Without the lock, concurrent CREATE ... IF NOT EXISTS collide on the
+    // catalog's unique indexes (23505); a few rounds make the race likely.
+    for (let round = 0; round < 5; round++) {
+      const url = await createDatabase(container, `runtime_race_${round}`);
+      const pools = Array.from({ length: 10 }, () => new pg.Pool({ connectionString: url, max: 1 }));
+      try {
+        const results = await Promise.allSettled(pools.map((p) => ensureRuntimeTables(p)));
+        expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
+      } finally {
+        await Promise.all(pools.map((p) => p.end()));
+      }
+    }
+  });
+});
