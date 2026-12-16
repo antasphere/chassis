@@ -188,12 +188,25 @@ jobs:
           }
           if [ -n "$DIST_TAG" ]; then
             CONTRACT="$(node -p "require('./packages/chassis-contract/package.json').name")"
-            LATEST_BEFORE="$(npm view "$CONTRACT" dist-tags.latest)"
+            LATEST_BEFORE="$(npm view "$CONTRACT" dist-tags.latest --prefer-online)"
             publish_one chassis-contract
-            sleep 10
+            # The registry's read lags the publish: wait until it shows this
+            # version under the tag, so the latest read below is fresh, not
+            # the copy from before the publish. Two minutes, then stop.
+            TAGS=""
+            for _ in $(seq 1 24); do
+              TAGS="$(npm view "$CONTRACT" dist-tags --json --prefer-online 2>/dev/null || true)"
+              SEEN="$(printf '%s' "$TAGS" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(String(JSON.parse(s)[process.argv[1]]??""))}catch{}})' "$DIST_TAG")"
+              if [ "$SEEN" = "$VERSION" ]; then break; fi
+              sleep 5
+            done
             echo "dist-tags of ${CONTRACT} after the first publish:"
-            npm view "$CONTRACT" dist-tags --json
-            LATEST_AFTER="$(npm view "$CONTRACT" dist-tags.latest)"
+            echo "$TAGS"
+            if [ "$SEEN" != "$VERSION" ]; then
+              echo "::error::${CONTRACT}: the registry does not show ${VERSION} under ${DIST_TAG} after two minutes — the four other packages are NOT published"
+              exit 1
+            fi
+            LATEST_AFTER="$(printf '%s' "$TAGS" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).latest??"")))')"
             if [ "$LATEST_AFTER" != "$LATEST_BEFORE" ]; then
               echo "::error::${CONTRACT}: latest moved from ${LATEST_BEFORE} to ${LATEST_AFTER} — the four other packages are NOT published"
               exit 1
