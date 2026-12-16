@@ -34,8 +34,10 @@ export interface StorageDriver {
    * Every key that starts with `prefix`, sorted (PRDCT-6525: the erasure
    * record kept as one object per tombstone). A prefix nothing is under
    * answers an empty list; a transport or permission error propagates.
+   * Optional so a driver written before 2.2.0 still satisfies the seam; both
+   * chassis drivers have it, and `ERASURE_LOG_STORE=storage` needs it.
    */
-  list(prefix: string): Promise<string[]>;
+  list?(prefix: string): Promise<string[]>;
   /** Boot probe: throw when the backing store is not writable. */
   healthcheck(): Promise<void>;
 }

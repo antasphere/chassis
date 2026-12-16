@@ -100,7 +100,7 @@ describe('erasure tombstone on the storage driver (ERASURE_LOG_STORE=storage)', 
     expect(res.status).toBe(200);
 
     const storage = createStorageDriver(app.env);
-    const keys = await storage.list(ERASURE_OBJECT_PREFIX);
+    const keys = await storage.list!(ERASURE_OBJECT_PREFIX);
     expect(keys).toHaveLength(1);
     expect(keys[0]).toMatch(new RegExp(`-${VICTIM_ID}\\.json$`));
     const raw = await text(await storage.getStream(keys[0]!));

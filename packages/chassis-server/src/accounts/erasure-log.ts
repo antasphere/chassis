@@ -215,6 +215,9 @@ export class StorageErasureLog implements ErasureRecord {
     /** The fingerprint key: the resolved auth secret (never stored beside the record). */
     private readonly fingerprintKey: string
   ) {
+    if (typeof storage.list !== 'function') {
+      throw new Error('ERASURE_LOG_STORE=storage needs a storage driver that can list a prefix');
+    }
     this.legacy = new ErasureLog(dataDir, logger, fingerprintKey);
   }
 
@@ -237,7 +240,7 @@ export class StorageErasureLog implements ErasureRecord {
 
   async read(): Promise<ErasureTombstone[]> {
     const out: ErasureTombstone[] = await this.legacy.read();
-    for (const key of await this.storage.list(ERASURE_OBJECT_PREFIX)) {
+    for (const key of await this.storage.list!(ERASURE_OBJECT_PREFIX)) {
       const raw = await streamToString(await this.storage.getStream(key));
       try {
         const tomb = parseTombstone(raw);

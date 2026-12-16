@@ -70,7 +70,7 @@ const put = (started: Started, body: Buffer, headers: Record<string, string> = s
 const complete = (token: string) => post('/files/direct-uploads/complete', { token });
 
 /** Every staging object left in the bucket. */
-const staging = () => createStorageDriver(app.env).list('uploads/');
+const staging = () => createStorageDriver(app.env).list!('uploads/');
 
 beforeAll(async () => {
   pg = await startPostgres();
