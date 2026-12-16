@@ -28,6 +28,7 @@ const platform = createPlatform(minimalTool);
 
 export const host: ChassisTestHost<HostBootResult, HostBootOverrides> = {
   boot: (source, overrides) => platform.boot(source, overrides),
+  release: (source, overrides) => platform.release(source, overrides),
   migrationsDir: MIGRATIONS_FIXTURE,
   drLib: join(here, 'dr-lib.sh'),
   identity: THINGS_IDENTITY,

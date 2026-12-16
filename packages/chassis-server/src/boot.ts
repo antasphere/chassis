@@ -1,6 +1,8 @@
-import { migrationStatus, runMigrations } from '@antasphere/chassis-db/migrate';
+import { migrationStatus, runMigrations, type MigrationStatus } from '@antasphere/chassis-db/migrate';
+import type { DbHandle } from '@antasphere/chassis-db';
 import { and, count, eq, isNull } from 'drizzle-orm';
 import type { Hono } from 'hono';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type { z } from 'zod';
 import { APIError } from 'better-auth/api';
@@ -19,8 +21,9 @@ import {
   buildPasswordResetEmail,
   buildVerifyEmailEmail
 } from './email/index.js';
-import { hubConfig, parseEnv } from './env.js';
+import { hubConfig, parseEnv, type ToolEnv } from './env.js';
 import { createAuth, mcpResourceUrl, type AccountEvent } from './identity/index.js';
+import type { Auth } from './identity/better-auth.js';
 import { HUB_SSO_CONNECT_SCOPE, HubSsoService } from './identity/index.js';
 import { HubGrantService } from './identity/index.js';
 import { HubLogoutService } from './identity/index.js';
@@ -33,7 +36,14 @@ import { mcpRoutes } from './mcp/index.js';
 import { wellKnownRoutes } from './routes/index.js';
 import { instanceSettings, user as userTable, workspaceMembers, workspaces } from '@antasphere/chassis-db';
 import { FileService } from './files/index.js';
-import { createJobs, DEFAULT_USAGE_RETRY, PgBossUsageSink, type UsageRetry } from './jobs/index.js';
+import {
+  createJobs,
+  DEFAULT_USAGE_RETRY,
+  ensureRuntimeTables,
+  PgBossUsageSink,
+  type JobDeclaration,
+  type UsageRetry
+} from './jobs/index.js';
 import {
   assertToolEntitlements,
   describeHubClockSkew,
@@ -44,7 +54,7 @@ import {
   HubMachineToken,
   HubUsagePoster
 } from './entitlements/index.js';
-import { createLogger } from './logger.js';
+import { createLogger, type Logger } from './logger.js';
 import { createStorageDriver } from './storage/index.js';
 import { createRateLimiters, makeClientIp, rateLimit } from './middleware/index.js';
 import { hstsValue } from './middleware/index.js';
@@ -98,50 +108,13 @@ export async function bootPlatform<
   source: NodeJS.ProcessEnv = process.env,
   overrides: BootOverrides<TToolOverrides> = {}
 ): Promise<BootResult<TEnvShape, TDomain, TEvents>> {
-  assertToolIdentity(tool.identity);
-  assertToolCopy(tool.copy);
-  const env = parseEnv<TEnvShape>(source, {
-    version: tool.runtime.version,
-    ...(tool.env ? { extension: tool.env } : {})
-  });
-  const logger = createLogger(env);
+  const { env, logger, lockUrl } = prepare(tool, source);
   const state = createRuntimeState();
 
   logger.info({ serviceRole: env.SERVICE_ROLE, nodeEnv: env.NODE_ENV }, 'booting');
-  // The address of whatever holds ONE server session (PRDCT-6525): the
-  // session advisory locks (migrations, the job install, last-owner, hub
-  // grant, connections). A transaction-mode pooler hands each transaction to
-  // any server connection, so a session lock taken through it guards
-  // nothing; DATABASE_DIRECT_URL goes around the pooler. Unset: the one
-  // address serves both, as in 2.1.
-  const lockUrl = env.DATABASE_DIRECT_URL ?? env.DATABASE_URL;
 
   state.reason = 'connecting to database';
-  const db = tool.db(env.DATABASE_URL, { poolMax: env.DATABASE_POOL_MAX });
-  // A tool's `db` written for 2.1 ignores the second argument: the size is
-  // set on the built pool, which pg-pool reads at every checkout (`_isFull`,
-  // pg-pool 3.14.0 index.js:120). Only when the variable is SET: a tool that
-  // sizes its own pool and sets nothing keeps the size it chose.
-  if (isSet(source.DATABASE_POOL_MAX) && db.pool.options.max !== env.DATABASE_POOL_MAX) {
-    db.pool.options.max = env.DATABASE_POOL_MAX;
-  }
-  // createDb already survives an idle connection ended by the server (a
-  // Postgres restart); this listener is only what makes it visible in the log.
-  db.pool.on('error', (err) =>
-    logger.warn(
-      { err },
-      'postgres ended an idle pooled connection; the pool opens a new one on the next query'
-    )
-  );
-  // The checked-out case (PRDCT-3583): createDb keeps it from reaching the
-  // process; this is what makes it visible, for as long as a client is out.
-  const logCheckedOut = (err: Error) =>
-    logger.error(
-      { err },
-      'postgres ended a checked-out connection; its query or transaction fails and the pool drops it'
-    );
-  db.pool.on('acquire', (client) => client.on('error', logCheckedOut));
-  db.pool.on('release', (_err, client) => client.off('error', logCheckedOut));
+  const db = openDb(tool, env.DATABASE_URL, env, source, logger);
   // The last resort: an exception nothing caught closes this replica's
   // surface (503 service_closed, as a refused tombstone does) instead of
   // ending the process with every request in flight; UNCAUGHT_EXCEPTION=exit
@@ -814,11 +787,7 @@ export async function bootPlatform<
     overrides.usageDownstream ?? hubUsagePoster ?? new NoopUsageSink(),
     auth,
     audit,
-    [
-      ...webhookJobs(webhooks, logger, env.WEBHOOK_DELIVERY_RETENTION_DAYS),
-      ...connectionJobs(connections, logger, env.WEBHOOK_DELIVERY_RETENTION_DAYS),
-      ...(tool.jobs?.({ env, db: db.db, logger, getTool: () => domainRef.current }) ?? [])
-    ],
+    jobDeclarations(tool, { env, db, logger, webhooks, connections, getTool: () => domainRef.current }),
     usageRetry,
     { lockUrl }
   );
@@ -1171,4 +1140,225 @@ export async function bootPlatform<
 /** A variable present in the source with a non-blank value (the env schema reads a blank one as unset). */
 function isSet(value: string | undefined): boolean {
   return value !== undefined && value.trim() !== '';
+}
+
+/** The first steps of a boot and of a release: the definition checked, the env parsed, the logger, the lock address. */
+function prepare<TEnvShape extends z.ZodRawShape, TDomain, TBuckets extends string, TEvents, TToolOverrides>(
+  tool: ToolDefinition<TEnvShape, TDomain, TBuckets, TEvents, TToolOverrides>,
+  source: NodeJS.ProcessEnv
+): { env: ToolEnv<TEnvShape>; logger: Logger; lockUrl: string } {
+  assertToolIdentity(tool.identity);
+  assertToolCopy(tool.copy);
+  const env = parseEnv<TEnvShape>(source, {
+    version: tool.runtime.version,
+    ...(tool.env ? { extension: tool.env } : {})
+  });
+  const logger = createLogger(env);
+  // The address of whatever holds ONE server session (PRDCT-6525): the
+  // session advisory locks (migrations, the job install, last-owner, hub
+  // grant, connections). A transaction-mode pooler hands each transaction to
+  // any server connection, so a session lock taken through it guards
+  // nothing; DATABASE_DIRECT_URL goes around the pooler. Unset: the one
+  // address serves both, as in 2.1.
+  const lockUrl = env.DATABASE_DIRECT_URL ?? env.DATABASE_URL;
+  return { env, logger, lockUrl };
+}
+
+/** The tool's pool and drizzle handle on `url`, sized and logged. */
+function openDb<TEnvShape extends z.ZodRawShape, TDomain, TBuckets extends string, TEvents, TToolOverrides>(
+  tool: ToolDefinition<TEnvShape, TDomain, TBuckets, TEvents, TToolOverrides>,
+  url: string,
+  env: ToolEnv<TEnvShape>,
+  source: NodeJS.ProcessEnv,
+  logger: Logger
+): DbHandle {
+  const db = tool.db(url, { poolMax: env.DATABASE_POOL_MAX });
+  // A tool's `db` written for 2.1 ignores the second argument: the size is
+  // set on the built pool, which pg-pool reads at every checkout (`_isFull`,
+  // pg-pool 3.14.0 index.js:120). Only when the variable is SET: a tool that
+  // sizes its own pool and sets nothing keeps the size it chose.
+  if (isSet(source.DATABASE_POOL_MAX) && db.pool.options.max !== env.DATABASE_POOL_MAX) {
+    db.pool.options.max = env.DATABASE_POOL_MAX;
+  }
+  // createDb already survives an idle connection ended by the server (a
+  // Postgres restart); this listener is only what makes it visible in the log.
+  db.pool.on('error', (err) =>
+    logger.warn(
+      { err },
+      'postgres ended an idle pooled connection; the pool opens a new one on the next query'
+    )
+  );
+  // The checked-out case (PRDCT-3583): createDb keeps it from reaching the
+  // process; this is what makes it visible, for as long as a client is out.
+  const logCheckedOut = (err: Error) =>
+    logger.error(
+      { err },
+      'postgres ended a checked-out connection; its query or transaction fails and the pool drops it'
+    );
+  db.pool.on('acquire', (client) => client.on('error', logCheckedOut));
+  db.pool.on('release', (_err, client) => client.off('error', logCheckedOut));
+  return db;
+}
+
+/**
+ * Every job the runtime installs beside the chassis's own, in the one order
+ * a boot and a release share: the webhooks' four queues, the connections'
+ * purge, then the tool's `jobs` slot.
+ */
+function jobDeclarations<
+  TEnvShape extends z.ZodRawShape,
+  TDomain,
+  TBuckets extends string,
+  TEvents,
+  TToolOverrides
+>(
+  tool: ToolDefinition<TEnvShape, TDomain, TBuckets, TEvents, TToolOverrides>,
+  deps: {
+    env: ToolEnv<TEnvShape>;
+    db: DbHandle;
+    logger: Logger;
+    webhooks: WebhookService;
+    connections: ConnectionService<TDomain>;
+    getTool: () => TDomain | null;
+  }
+): JobDeclaration[] {
+  const { env, db, logger, webhooks, connections, getTool } = deps;
+  return [
+    ...webhookJobs(webhooks, logger, env.WEBHOOK_DELIVERY_RETENTION_DAYS),
+    ...connectionJobs(connections, logger, env.WEBHOOK_DELIVERY_RETENTION_DAYS),
+    ...(tool.jobs?.({ env, db: db.db, logger, getTool }) ?? [])
+  ];
+}
+
+/** What the release step did (docs/functions-profile-contract.md §4). */
+export interface ReleaseReport {
+  /** `applied`: how many migrations this run applied; `onDisk`: how many the image ships. */
+  migrations: { applied: number; onDisk: number };
+  /** Every queue installed, chassis and tool, in install order. */
+  queues: string[];
+  tookMs: number;
+}
+
+/** How many of the image's migrations the database has not applied. */
+function pendingCount(status: MigrationStatus): number {
+  return status.onDisk - (status.applied - status.unknownApplied);
+}
+
+/**
+ * The handlers the release builds are never run (no poller, no `runDue`):
+ * what only a handler reads stands here, and says so if anything ever reads it.
+ */
+const RELEASE_RUNS_NO_HANDLER = new Proxy(
+  {},
+  {
+    get(_target, key) {
+      throw new Error(`release: a job handler reached ${String(key)}, but the release step runs none`);
+    }
+  }
+);
+
+/**
+ * The release step (PRDCT-6525): once per deploy, before traffic. With the
+ * DIRECT address when set (`DATABASE_DIRECT_URL`), for everything it opens:
+ * the migrations under their advisory lock, then the job runtime's install
+ * exactly as a worker boot runs it (pg-boss's schema, every queue, schedule
+ * and queue option, chassis and tool, in order, under the install lock),
+ * then the runtime tables (`chassis_runtime`). It registers no poller,
+ * builds no HTTP app, reads no hub, and closes pg-boss and every pool it
+ * opened before it answers. `AUTO_MIGRATE` and `SERVICE_ROLE` are ignored.
+ * Throws on any failure, a database ahead of the image included: the deploy
+ * must stop.
+ */
+export async function releasePlatform<
+  TEnvShape extends z.ZodRawShape,
+  TDomain,
+  TBuckets extends string,
+  TEvents,
+  TToolOverrides
+>(
+  tool: ToolDefinition<TEnvShape, TDomain, TBuckets, TEvents, TToolOverrides>,
+  source: NodeJS.ProcessEnv = process.env,
+  overrides: BootOverrides<TToolOverrides> = {}
+): Promise<ReleaseReport> {
+  const started = Date.now();
+  const { env, logger, lockUrl } = prepare(tool, source);
+  logger.info('release: migrations, then the job runtime install');
+  const db = openDb(tool, lockUrl, env, source, logger);
+  let jobs: Awaited<ReturnType<typeof createJobs>> | undefined;
+  try {
+    const migrationsFolder = tool.runtime.findMigrationsDir();
+    const before = await migrationStatus({ connectionString: lockUrl, migrationsFolder });
+    if (before.downgrade) {
+      throw new Error(
+        `release refused: the database is AHEAD of this image: ${before.unknownApplied} applied migration(s) ` +
+          'this version does not ship (a downgrade, or edited migration files); deploy the version that applied them'
+      );
+    }
+    await runMigrations({
+      connectionString: lockUrl,
+      migrationsFolder,
+      log: (msg) => logger.info({ scope: 'migrate' }, msg)
+    });
+    const after = await migrationStatus({ connectionString: lockUrl, migrationsFolder });
+
+    // What the declarations need, built and never started: the webhook and
+    // connection services (their queues and options), the tool's slot. The
+    // secret boxes they hold open nothing here; a key of the moment stands
+    // in when AUTH_SECRET is unset, so the release writes nothing to DATA_DIR.
+    const authSecret = env.AUTH_SECRET ?? randomBytes(32).toString('hex');
+    const email = overrides.email ?? createEmailDriver(env, logger);
+    const webhooks = new WebhookService({
+      db: db.db,
+      logger,
+      authSecret,
+      identity: tool.identity,
+      version: tool.runtime.version,
+      policy: {
+        allowPrivateNetworks: env.WEBHOOKS_ALLOW_PRIVATE_NETWORKS,
+        httpsOnly: env.EDITION === 'cloud'
+      },
+      email,
+      brand: { name: tool.identity.displayName, tagline: tool.copy.mail.tagline },
+      publicBaseUrl: env.PUBLIC_BASE_URL,
+      catalog: buildWebhookCatalog(tool.webhooks),
+      dials: overrides.webhookDials
+    });
+    const connections = new ConnectionService<TDomain>({
+      db: db.db,
+      logger,
+      authSecret,
+      publicBaseUrl: env.PUBLIC_BASE_URL,
+      catalog: buildConnectionCatalog(tool.connections),
+      getTool: () => null,
+      instanceName: tool.identity.displayName,
+      sibling: null,
+      connectionString: lockUrl
+    });
+    jobs = await createJobs(
+      // pg-boss on the direct address too: the release is one process, once.
+      { ...env, DATABASE_URL: lockUrl },
+      db.db,
+      db.pool,
+      logger,
+      new NoopUsageSink(),
+      RELEASE_RUNS_NO_HANDLER as Auth,
+      new AuditService(db.db, logger),
+      jobDeclarations(tool, { env, db, logger, webhooks, connections, getTool: () => null }),
+      { ...DEFAULT_USAGE_RETRY, ...overrides.usageRetry },
+      { lockUrl, mode: 'release' }
+    );
+    await ensureRuntimeTables(db.pool);
+    // release: rate-limit table (wired at merge)
+
+    const report: ReleaseReport = {
+      migrations: { applied: pendingCount(before) - pendingCount(after), onDisk: after.onDisk },
+      queues: [...jobs.queues],
+      tookMs: Date.now() - started
+    };
+    logger.info({ release: report }, 'release: done');
+    return report;
+  } finally {
+    await jobs?.stop().catch((err: unknown) => logger.warn({ err }, 'release: pg-boss did not stop cleanly'));
+    await db.pool.end().catch(() => {});
+  }
 }

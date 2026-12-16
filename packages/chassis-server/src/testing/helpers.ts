@@ -77,8 +77,20 @@ export type TestApp<TResult extends BootResultLike = BootResultLike> = TResult &
  * it needs "some valid scope" or "some authenticated tool route", it takes
  * them from here.
  */
+/** A tool's release step, as `createPlatform(tool).release` hands it out (PRDCT-6525). */
+export type ReleaseFn<TOverrides> = (
+  source?: NodeJS.ProcessEnv,
+  overrides?: TOverrides
+) => Promise<{ migrations: { applied: number; onDisk: number }; queues: string[]; tookMs: number }>;
+
 export interface ChassisTestHost<TResult extends BootResultLike, TOverrides> {
   boot: BootFn<TResult, TOverrides>;
+  /**
+   * The host tool's release step (`createPlatform(tool).release`, PRDCT-6525).
+   * The functions-profile suite (release, `runDue`) skips under a host that
+   * does not give it.
+   */
+  release?: ReleaseFn<TOverrides>;
   /**
    * The host tool's migration history, the folder its boot applies: the suite's
    * migration checks run it a second time by hand. The chassis's own host gives
