@@ -962,7 +962,8 @@ export async function bootPlatform<
   const domain = tool.services(serviceCore);
   domainRef.current = domain;
 
-  const limiters = await createRateLimiters<TBuckets>(env, logger, tool.rateLimiters);
+  // The app's pool: read only by RATE_LIMIT_STORE=postgres (PRDCT-6525).
+  const limiters = await createRateLimiters<TBuckets>(env, logger, tool.rateLimiters, db.pool);
   const core: PlatformCore<TEnvShape, TBuckets, TEvents, TToolOverrides> = { ...serviceCore, limiters };
 
   // OAuth-bearer verification: local JWKS (we minted the token) + live
