@@ -135,3 +135,46 @@ describe('the completion record made lazily, from many instances at once (no rel
     }
   });
 });
+
+describe('the upgrade from a 2.2.0 release candidate before rc.4 (cron_runs only)', () => {
+  it('the next release adds the completion record, and the role granted by default privileges uses it', async () => {
+    const url = await createDatabase(container, 'runtime_upgrade_rc3');
+    const before = new pg.Pool({ connectionString: url, max: 2 });
+    let role: DbHandle | undefined;
+    try {
+      // What a release of rc.1 to rc.3 left: the schema and the cron record.
+      await before.query(`CREATE SCHEMA chassis_runtime`);
+      await before.query(
+        `CREATE TABLE chassis_runtime.cron_runs (queue text PRIMARY KEY, last_due_at timestamptz NOT NULL)`
+      );
+      // The grant the operator page asks for: on every table the owner makes there, now or later.
+      await before.query(`CREATE ROLE app_upgrade LOGIN PASSWORD 'app_upgrade_pw'`);
+      await before.query(`GRANT CONNECT ON DATABASE runtime_upgrade_rc3 TO app_upgrade`);
+      await before.query(`REVOKE CREATE ON DATABASE runtime_upgrade_rc3 FROM PUBLIC`);
+      await before.query(`GRANT USAGE ON SCHEMA chassis_runtime TO app_upgrade`);
+      await before.query(
+        `ALTER DEFAULT PRIVILEGES IN SCHEMA chassis_runtime GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_upgrade`
+      );
+      await before.query(
+        `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA chassis_runtime TO app_upgrade`
+      );
+
+      await ensureRuntimeTables(before); // the next release, with the owner's rights
+      const [row] = (
+        await before.query<{ t: string | null }>(
+          `SELECT to_regclass('chassis_runtime.direct_upload_completions')::text AS t`
+        )
+      ).rows;
+      expect(row!.t).toBe('chassis_runtime.direct_upload_completions');
+
+      const u = new URL(url);
+      u.username = 'app_upgrade';
+      u.password = 'app_upgrade_pw';
+      role = createDb(u.toString(), {});
+      expect(await pgDirectUploadCompletions(role.db).claim('uploads/ws/up', Date.now() + 60_000)).toBe(true);
+    } finally {
+      await role?.pool.end();
+      await before.end();
+    }
+  });
+});

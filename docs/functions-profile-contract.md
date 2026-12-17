@@ -203,7 +203,9 @@ without checksums, such as an older MinIO).
 `DATABASE_URL` and `DATABASE_DIRECT_URL` with `sslmode=prefer`, `require` or `verify-ca` are read
 as `sslmode=verify-full`: what pg 8 already does with those three (it warns at every process start
 that pg 9 will not). The TLS check is the same; the warning is gone. An address with
-`uselibpqcompat=true` is left as written.
+`uselibpqcompat=true` is left as written. The parsed env carries the address written that way: a
+tool that hands `env.DATABASE_URL` to a libpq client (psql, pg_dump) gets libpq's `verify-full`,
+which needs the server's root certificate; such a tool reads the address from `process.env`.
 
 ## 6.2 A workspace the person does not belong to (by design)
 
