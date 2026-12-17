@@ -3,7 +3,7 @@ import { mkdir, stat } from 'node:fs/promises';
 import type { Readable } from 'node:stream';
 import { and, desc, eq, isNull, type SQL } from 'drizzle-orm';
 import { fileUploaders, files, type Db, type DbConn, type FileRow } from '@antasphere/chassis-db';
-import { blobKey, type StorageDriver } from '../storage/driver.js';
+import { blobKey, type DirectUploadStorage, type StorageDriver } from '../storage/driver.js';
 import { cursorRowId, keysetBefore, pageOf } from '../pagination.js';
 import type { Logger } from '../logger.js';
 import { FileTooLargeError, spoolUpload } from './spool.js';
@@ -36,52 +36,98 @@ export class FileService {
     const spool = await spoolUpload(opts.body, opts.maxBytes, this.spoolDir);
     const spoolPath = spool.path;
     const size = spool.sizeBytes;
-    const sha256 = spool.sha256;
 
     try {
-      // Idempotent per (workspace, sha): reuse (and revive) an existing row.
-      const [existing] = await this.db
-        .select()
-        .from(files)
-        .where(and(eq(files.workspaceId, opts.workspaceId), eq(files.sha256, sha256)))
-        .limit(1);
-      const key = blobKey(opts.workspaceId, sha256);
-
-      if (existing) {
-        if (!(await this.storage.exists(key))) {
-          await this.storage.put(key, createReadStream(spoolPath), {
-            contentType: existing.contentType,
-            sizeBytes: size
-          });
-        }
-        if (existing.deletedAt) {
-          await this.db.update(files).set({ deletedAt: null }).where(eq(files.id, existing.id));
-          existing.deletedAt = null;
-        }
-        await this.recordUploader(existing.id, opts.createdBy);
-        return { file: existing, deduplicated: true };
-      }
-
-      await this.storage.put(key, createReadStream(spoolPath), {
+      return await this.record({
+        workspaceId: opts.workspaceId,
+        createdBy: opts.createdBy,
+        originalName: opts.originalName,
         contentType: opts.contentType,
-        sizeBytes: size
+        sha256: spool.sha256,
+        sizeBytes: size,
+        store: (key, contentType) =>
+          this.storage.put(key, createReadStream(spoolPath), { contentType, sizeBytes: size })
       });
-      const [row] = await this.db
-        .insert(files)
-        .values({
-          workspaceId: opts.workspaceId,
-          sha256,
-          sizeBytes: size,
-          contentType: opts.contentType,
-          originalName: opts.originalName,
-          createdBy: opts.createdBy
-        })
-        .returning();
-      await this.recordUploader(row!.id, opts.createdBy);
-      return { file: row!, deduplicated: false };
     } finally {
       await spool.cleanup();
     }
+  }
+
+  /**
+   * A direct upload's tail (PRDCT-6525): the bytes are already checked in the
+   * bucket at `stagingKey` (size and SHA-256, `DirectUploadService`); they are
+   * recorded exactly as a streamed upload's, the blob placed by a server-side
+   * copy instead of a put (skipped when the blob already exists). The caller
+   * removes the staging object.
+   */
+  async recordDirect(opts: {
+    workspaceId: string;
+    createdBy: string;
+    originalName: string;
+    contentType: string;
+    sha256: string;
+    sizeBytes: number;
+    stagingKey: string;
+    direct: DirectUploadStorage;
+  }): Promise<{ file: FileRow; deduplicated: boolean }> {
+    return this.record({
+      ...opts,
+      store: (key, contentType) => opts.direct.copy(opts.stagingKey, key, { contentType })
+    });
+  }
+
+  /**
+   * What both uploads do once the bytes are known (sha256 and size): one
+   * private tail, in this order. Idempotent per (workspace, sha): an existing
+   * row is reused (its blob put back when missing, the row revived when
+   * soft-deleted); otherwise the blob is stored under its content address and
+   * the row inserted. The uploader is recorded on both paths. `store` places
+   * the bytes under the key with the given type.
+   */
+  private async record(opts: {
+    workspaceId: string;
+    createdBy: string;
+    originalName: string;
+    contentType: string;
+    sha256: string;
+    sizeBytes: number;
+    store: (key: string, contentType: string) => Promise<void>;
+  }): Promise<{ file: FileRow; deduplicated: boolean }> {
+    const { sha256 } = opts;
+    // Idempotent per (workspace, sha): reuse (and revive) an existing row.
+    const [existing] = await this.db
+      .select()
+      .from(files)
+      .where(and(eq(files.workspaceId, opts.workspaceId), eq(files.sha256, sha256)))
+      .limit(1);
+    const key = blobKey(opts.workspaceId, sha256);
+
+    if (existing) {
+      if (!(await this.storage.exists(key))) {
+        await opts.store(key, existing.contentType);
+      }
+      if (existing.deletedAt) {
+        await this.db.update(files).set({ deletedAt: null }).where(eq(files.id, existing.id));
+        existing.deletedAt = null;
+      }
+      await this.recordUploader(existing.id, opts.createdBy);
+      return { file: existing, deduplicated: true };
+    }
+
+    await opts.store(key, opts.contentType);
+    const [row] = await this.db
+      .insert(files)
+      .values({
+        workspaceId: opts.workspaceId,
+        sha256,
+        sizeBytes: opts.sizeBytes,
+        contentType: opts.contentType,
+        originalName: opts.originalName,
+        createdBy: opts.createdBy
+      })
+      .returning();
+    await this.recordUploader(row!.id, opts.createdBy);
+    return { file: row!, deduplicated: false };
   }
 
   /**

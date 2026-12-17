@@ -57,7 +57,15 @@ import {
   breakGlassResetTwoFactorRequestSchema,
   breakGlassResetTwoFactorSchema
 } from '../schemas/break-glass.js';
-import { fileSchema, filesListSchema, fileUploadedSchema, fileUploadQuerySchema } from '../schemas/files.js';
+import {
+  directUploadCompleteSchema,
+  directUploadInitSchema,
+  directUploadSchema,
+  fileSchema,
+  filesListSchema,
+  fileUploadedSchema,
+  fileUploadQuerySchema
+} from '../schemas/files.js';
 import {
   demoPassesListSchema,
   demoPassMintedSchema,
@@ -1222,6 +1230,55 @@ export const fileUploadRoute = createRoute({
     403: errorResponses[403],
     413: jsonBody(apiErrorSchema, 'Payload exceeds the instance size cap'),
     400: errorResponses[400]
+  }
+});
+
+/**
+ * Direct uploads (PRDCT-6525): the bytes go straight to the bucket, never
+ * through the server. Both routes always answer (the OpenAPI document does not
+ * depend on the instance's switches): 404 `direct_upload_unavailable` while
+ * the instance has them off (`FILES_DIRECT_UPLOAD`, S3 storage only).
+ */
+export const fileDirectUploadRoute = createRoute({
+  method: 'post',
+  path: '/files/direct-uploads',
+  tags: ['files'],
+  summary: 'Start a direct upload: a presigned PUT for the bytes, and the token that completes it',
+  description:
+    'The same checks as the streamed upload (scope, size cap, the priced action), judged on `sizeBytes`. ' +
+    'Send the bytes to `url` with exactly `headers` (the signed size, type and SHA-256 checksum: the bucket ' +
+    'refuses other bytes or another size) before `expiresAt`, then call `POST /files/direct-uploads/complete`.',
+  request: {
+    body: jsonRequestBody(directUploadInitSchema, 'What will be sent: name, type, exact size, SHA-256')
+  },
+  responses: {
+    201: jsonBody(directUploadSchema, 'Where and how to send the bytes, and the completion token'),
+    400: errorResponses[400],
+    401: errorResponses[401],
+    403: errorResponses[403],
+    404: jsonBody(apiErrorSchema, 'direct_upload_unavailable: this instance does not take direct uploads'),
+    413: jsonBody(apiErrorSchema, 'file_too_large: the size exceeds the instance size cap')
+  }
+});
+
+export const fileDirectUploadCompleteRoute = createRoute({
+  method: 'post',
+  path: '/files/direct-uploads/complete',
+  tags: ['files'],
+  summary: 'Complete a direct upload: check the bytes in the bucket and record the file',
+  description:
+    'Checks the object the presigned PUT left (its size and SHA-256), moves it under its content address ' +
+    'and answers like the streamed upload. The staging object is removed whatever the outcome.',
+  request: { body: jsonRequestBody(directUploadCompleteSchema, 'The token the start answered') },
+  responses: {
+    201: jsonBody(fileUploadedSchema, 'Stored (content-addressed, idempotent per workspace)'),
+    400: jsonBody(
+      apiErrorSchema,
+      "upload_incomplete (no object, or its size or checksum does not match), invalid_token (bad, expired, or another person's or workspace's)"
+    ),
+    401: errorResponses[401],
+    403: errorResponses[403],
+    404: jsonBody(apiErrorSchema, 'direct_upload_unavailable: this instance does not take direct uploads')
   }
 });
 

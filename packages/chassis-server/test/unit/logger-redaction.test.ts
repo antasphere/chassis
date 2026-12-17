@@ -28,6 +28,7 @@ describe('log redaction', () => {
     const out = capture((log) =>
       log.info({
         DATABASE_URL: 'postgres://u:p@h/db',
+        DATABASE_DIRECT_URL: 'postgres://u:p@direct-host/db',
         AUTH_SECRET: 'auth-secret-value',
         GOOGLE_CLIENT_SECRET: 'google-secret-value',
         HUB_CLIENT_SECRET: 'hub-client-secret-value'
@@ -37,6 +38,7 @@ describe('log redaction', () => {
     expect(out).not.toContain('hub-client-secret-value');
     expect(out).not.toContain('auth-secret-value');
     expect(out).not.toContain('postgres://u:p@h/db');
+    expect(out).not.toContain('postgres://u:p@direct-host/db');
   });
 
   it('redacts camelCase and snake_case secret keys the `*.secret` glob misses', () => {

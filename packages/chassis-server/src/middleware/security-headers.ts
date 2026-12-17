@@ -40,10 +40,20 @@ export interface CspOptions {
    * never a chassis default.
    */
   imgSrc?: readonly string[];
+  /**
+   * Extra `connect-src` sources beyond 'self': the bucket's origin while
+   * direct uploads are on (FILES_DIRECT_UPLOAD, PRDCT-6539), the one address
+   * outside the dashboard's own a browser then sends to. Exact origins only.
+   */
+  connectSrc?: readonly string[];
 }
 
-export function buildCsp(scriptHashes: string[], { frameSrc = [], imgSrc = [] }: CspOptions = {}): string {
+export function buildCsp(
+  scriptHashes: string[],
+  { frameSrc = [], imgSrc = [], connectSrc = [] }: CspOptions = {}
+): string {
   const script = ["'self'", ...scriptHashes].join(' ');
+  const connect = ["'self'", ...connectSrc].join(' ');
   const frame = ["'self'", ...frameSrc].join(' ');
   const img = ["'self'", 'data:', ...imgSrc].join(' ');
   return [
@@ -58,7 +68,7 @@ export function buildCsp(scriptHashes: string[], { frameSrc = [], imgSrc = [] }:
     // dashboard's own origin stays the only script and connect source.
     "style-src 'self' 'unsafe-inline' https://api.fontshare.com https://fonts.googleapis.com",
     `img-src ${img}`,
-    "connect-src 'self'",
+    `connect-src ${connect}`,
     "font-src 'self' https://cdn.fontshare.com https://fonts.gstatic.com",
     `frame-src ${frame}`,
     "object-src 'none'",

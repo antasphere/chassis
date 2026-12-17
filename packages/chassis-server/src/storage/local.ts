@@ -1,5 +1,5 @@
 import { createWriteStream } from 'node:fs';
-import { mkdir, open, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, normalize, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { randomUUID } from 'node:crypto';
@@ -82,6 +82,32 @@ export class LocalStorageDriver implements StorageDriver {
     } catch (err) {
       if (!isEnoent(err)) throw err;
     }
+  }
+
+  async list(prefix: string): Promise<string[]> {
+    // Walk the deepest directory the prefix names, then keep the keys that
+    // start with the whole prefix (S3's string-prefix semantics, so a prefix
+    // need not end at a `/`).
+    const cut = prefix.lastIndexOf('/');
+    const dirKey = cut === -1 ? '' : prefix.slice(0, cut);
+    const start = dirKey === '' ? this.blobRoot : this.pathFor(dirKey);
+    const out: string[] = [];
+    const walk = async (dir: string, keyPrefix: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch (err) {
+        if (isEnoent(err)) return;
+        throw err;
+      }
+      for (const entry of entries) {
+        const key = keyPrefix === '' ? entry.name : `${keyPrefix}/${entry.name}`;
+        if (entry.isDirectory()) await walk(join(dir, entry.name), key);
+        else if (entry.isFile() && key.startsWith(prefix)) out.push(key);
+      }
+    };
+    await walk(start, dirKey);
+    return out.sort();
   }
 
   async healthcheck(): Promise<void> {

@@ -50,7 +50,14 @@ export const instanceInfoSchema = z.object({
   features: z.object({
     mcp: z.boolean(),
     oauth: z.boolean(),
-    files: z.boolean()
+    files: z.boolean(),
+    /**
+     * `true` while the operator's FILES_DIRECT_UPLOAD switch is on (2.2.0):
+     * a client sends file bytes straight to the bucket through
+     * `POST /files/direct-uploads`. ABSENT otherwise, never false, so an
+     * instance without the switch serves the same discovery bytes as before.
+     */
+    directUpload: z.boolean().optional()
   }),
   /**
    * `true` while the operator's DEMO_SIGN_IN switch is on (self-hosted

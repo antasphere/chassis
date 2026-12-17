@@ -231,6 +231,8 @@ export class FakeHub {
   readonly meAppsRequests: Array<{ auth: string | null; orgId: string | null }> = [];
   /** GET /api/v1/tool-origins (PRDCT-3772): `ok` answers the registry's origins, `http500` a 500, `network` destroys the socket. */
   toolOriginsMode: 'ok' | 'http500' | 'network' = 'ok';
+  /** GET /api/v1/tool-origins answers after this many milliseconds (a slow hub, PRDCT-6525). 0 = at once. */
+  toolOriginsDelayMs = 0;
   /** Every read of GET /api/v1/tool-origins: the authorization header presented (the chassis sends none). */
   readonly toolOriginsRequests: Array<{ auth: string | null }> = [];
   /** POST /api/v1/sso/connect-token (PRDCT-3774): `ok` mints, `http500` a 500, `network` destroys the socket. */
@@ -1134,6 +1136,15 @@ export class FakeHub {
   // against the hub's contract before it is sent.
   private handleToolOrigins(req: IncomingMessage, res: ServerResponse): void {
     this.toolOriginsRequests.push({ auth: req.headers.authorization ?? null });
+    if (this.toolOriginsDelayMs > 0) {
+      const delayMs = this.toolOriginsDelayMs;
+      setTimeout(() => this.answerToolOrigins(res), delayMs).unref();
+      return;
+    }
+    this.answerToolOrigins(res);
+  }
+
+  private answerToolOrigins(res: ServerResponse): void {
     if (this.toolOriginsMode === 'network') {
       res.socket?.destroy();
       return;

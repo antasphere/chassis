@@ -328,8 +328,13 @@ export interface ToolDefinition<
     /** Directory holding the built dashboard SPA. */
     publicDir: string;
   };
-  /** Slot 2: the pool + drizzle handle over the tool's merged schema. */
-  db: (url: string) => DbHandle;
+  /**
+   * Slot 2: the pool + drizzle handle over the tool's merged schema.
+   * `options.poolMax` is `DATABASE_POOL_MAX` (PRDCT-6525): forward it to
+   * `createDb`'s `max`. A tool whose function ignores it still gets the size
+   * when the variable is set: boot sets the built pool's `max` itself.
+   */
+  db: (url: string, options?: { poolMax?: number }) => DbHandle;
   /** Slot 3: the tool's own environment keys, merged into the chassis schema. */
   env?: EnvExtension<TEnvShape>;
   /** Slot 4: the scope vocabulary and the machine allowlist. */
@@ -511,6 +516,8 @@ export interface BootOverrides<TToolOverrides = never> {
   siblingFetch?: typeof fetch | undefined;
   /** The transport of the hub call (`core.hub.request`, identity/hub-request.ts) to the hub's `/api/v1`, for a suite that stands in for the hub's answers. */
   hubRequestFetch?: typeof fetch | undefined;
+  /** How the process ends under `UNCAUGHT_EXCEPTION=exit` (state.ts), for a suite that watches the exit without ending its runner. */
+  uncaughtExit?: ((code: number) => void) | undefined;
 }
 
 export interface BootResult<

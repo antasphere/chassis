@@ -20,6 +20,13 @@
  *     commit subjects, and never auto-increments: the kind is the one
  *     argument, chosen by the human.
  *
+ *   node scripts/release.mjs dist-tag
+ *
+ *     Prints the npm dist-tag the version of the package files publishes under
+ *     (`distTagOf`, the ONE place that decides it): `next` for a version with a
+ *     hyphen (a release candidate, X.Y.Z-rc.N), an empty line for a plain
+ *     release (npm's default, `latest`). release.yml reads it from here.
+ *
  *   node scripts/release.mjs guard
  *
  *     The structural check CI and release.yml run first: refuses when the
@@ -44,6 +51,7 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const VERSION_FILES = [
   'package.json',
@@ -56,6 +64,12 @@ const VERSION_FILES = [
 const RELEASE_BRANCH = 'main';
 const KINDS = ['patch', 'minor', 'major'];
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
+/**
+ * A release candidate, `X.Y.Z-rc.N`: published under the npm dist-tag `next`,
+ * never `latest` (release.yml), for a consumer that tries a version before its
+ * release. Only the guard accepts one; the bump motion stays on plain versions.
+ */
+const RELEASE_CANDIDATE = /^(\d+)\.(\d+)\.(\d+)-rc\.(\d+)$/;
 
 function fail(message) {
   // The `::error::` prefix makes the line a GitHub annotation when this runs
@@ -76,8 +90,12 @@ function repoRoot() {
   return r.stdout.trim();
 }
 
-/** The TOP-LEVEL version each package file declares (parsed, never grepped); all must agree and be a plain semver. */
-function readVersion(root) {
+/**
+ * The TOP-LEVEL version each package file declares (parsed, never grepped);
+ * all must agree and be a plain semver, or a release candidate where the
+ * caller accepts one (the guard).
+ */
+function readVersion(root, { allowCandidate = false } = {}) {
   const seen = VERSION_FILES.map((f) => {
     let parsed;
     try {
@@ -95,8 +113,24 @@ function readVersion(root) {
     );
   }
   const version = seen[0].version;
-  if (!SEMVER.test(version)) fail(`"${version}" is not a plain X.Y.Z semver`);
-  return version;
+  if (SEMVER.test(version)) return version;
+  if (allowCandidate && RELEASE_CANDIDATE.test(version)) return version;
+  if (RELEASE_CANDIDATE.test(version)) {
+    fail(
+      `"${version}" is a release candidate: put the six package files back on the last release before \`pnpm release\``
+    );
+  }
+  fail(`"${version}" is not a plain X.Y.Z semver (nor an X.Y.Z-rc.N candidate)`);
+}
+
+/**
+ * The npm dist-tag a version publishes under, decided here and nowhere else:
+ * any pre-release (a hyphen: X.Y.Z-rc.N) goes to `next`, so `latest` can only
+ * ever move to a plain release; a plain release returns null (npm's default,
+ * `latest`).
+ */
+export function distTagOf(version) {
+  return version.includes('-') ? 'next' : null;
 }
 
 function nextVersion(current, kind) {
@@ -213,14 +247,14 @@ function parseArgs(argv) {
     else if (args.kind) fail(`one command only (got ${args.kind} and ${a})`);
     else args.kind = a;
   }
-  if (args.kind === 'guard' && (args.title || args.push || args.dryRun)) {
-    fail('guard takes no options: it reads, and writes nothing');
+  if ((args.kind === 'guard' || args.kind === 'dist-tag') && (args.title || args.push || args.dryRun)) {
+    fail(`${args.kind} takes no options: it reads, and writes nothing`);
   }
   return args;
 }
 
 function guard(root) {
-  const version = readVersion(root);
+  const version = readVersion(root, { allowCandidate: true });
   const tag = `v${version}`;
   const head = git(['rev-parse', 'HEAD'], { root }).out;
 
@@ -297,8 +331,17 @@ function release(root, { kind, title, push, dryRun }) {
   );
 }
 
-const args = parseArgs(process.argv.slice(2));
-const root = repoRoot();
-if (args.kind === 'guard') guard(root);
-else if (KINDS.includes(args.kind)) release(root, args);
-else fail(`usage: release.mjs <${KINDS.join('|')}> [--title "…"] [--push] [--dry-run]  |  release.mjs guard`);
+// Run as a command, never on an import (the tests import `distTagOf`).
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const args = parseArgs(process.argv.slice(2));
+  const root = repoRoot();
+  if (args.kind === 'guard') guard(root);
+  else if (args.kind === 'dist-tag')
+    console.log(distTagOf(readVersion(root, { allowCandidate: true })) ?? '');
+  else if (KINDS.includes(args.kind)) release(root, args);
+  else {
+    fail(
+      `usage: release.mjs <${KINDS.join('|')}> [--title "…"] [--push] [--dry-run]  |  release.mjs guard  |  release.mjs dist-tag`
+    );
+  }
+}

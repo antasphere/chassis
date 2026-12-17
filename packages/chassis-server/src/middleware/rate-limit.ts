@@ -1,21 +1,25 @@
 import {
   RateLimiterMemory,
+  RateLimiterPostgres,
   RateLimiterRedis,
   RateLimiterRes,
   type RateLimiterAbstract
 } from 'rate-limiter-flexible';
+import type pg from 'pg';
 import type { Context, MiddlewareHandler } from 'hono';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import type { EntitlementService, Principal } from '@antasphere/chassis-contract';
 import type { Env } from '../env.js';
 import type { Logger } from '../logger.js';
 import { readRequestBodyOnce } from './body-once.js';
+import { RUNTIME_TABLES_LOCK_KEY } from '../jobs/run-due.js';
 
 /**
  * Auth-surface rate limits (ours, not Better Auth's built-in): login, OTP
  * sends, invitation acceptance, setup attempts, API-key verification
  * failures. Memory backend per replica by default; Redis when REDIS_URL is
- * set so limits hold across replicas (Profile B).
+ * set so limits hold across replicas (Profile B); the app's own Postgres when
+ * RATE_LIMIT_STORE=postgres (function hosting, no Redis: PRDCT-6525).
  */
 /** Workspace-creation attempts one person gets per hour; an address gets ten times that. */
 export const WORKSPACE_CREATE_PER_PERSON = 60;
@@ -96,22 +100,115 @@ export interface BucketDeclaration {
 }
 
 /**
+ * Where the shared counters of `RATE_LIMIT_STORE=postgres` live: one table for
+ * every bucket (the `rl:<prefix>` key prefix keeps them apart, as in Redis),
+ * in the runtime schema the tool's migrations never see (PRDCT-6525).
+ */
+export const RATE_LIMIT_SCHEMA = 'chassis_runtime';
+export const RATE_LIMIT_TABLE = 'rate_limits';
+
+/**
+ * Create the shared rate-limit table when it is not there: the schema, then
+ * the table EXACTLY as `RateLimiterPostgres` (rate-limiter-flexible 7.4.0,
+ * `_getCreateTableStmt`) creates it, schema-qualified. Its only index is the
+ * primary key's. Idempotent: a table already there costs one read and no DDL
+ * (a cold start on function hosting runs this), and a concurrent creation by
+ * another instance (`23505` on the catalog, what the library itself tolerates)
+ * counts as created.
+ */
+export async function ensureRateLimitTable(pool: Pick<pg.Pool, 'query'>): Promise<void> {
+  const present = await pool.query<{ present: boolean }>(
+    `SELECT to_regclass('"${RATE_LIMIT_SCHEMA}"."${RATE_LIMIT_TABLE}"') IS NOT NULL AS present`
+  );
+  if (present.rows[0]?.present) return;
+  const tolerateRace = (err: unknown) => {
+    if ((err as { code?: string } | null)?.code !== '23505') throw err;
+  };
+  // ONE simple-protocol query is one implicit transaction: the advisory lock
+  // the job runtime's tables take (`RUNTIME_TABLES_LOCK_KEY`) is held to its
+  // end, so this creation and `ensureRuntimeTables` never race on the shared
+  // schema `chassis_runtime`, whichever instance runs first.
+  await pool
+    .query(
+      `SELECT pg_advisory_xact_lock(${RUNTIME_TABLES_LOCK_KEY});
+    CREATE SCHEMA IF NOT EXISTS "${RATE_LIMIT_SCHEMA}";
+    CREATE TABLE IF NOT EXISTS "${RATE_LIMIT_SCHEMA}"."${RATE_LIMIT_TABLE}" (
+      key varchar(255) PRIMARY KEY,
+      points integer NOT NULL DEFAULT 0,
+      expire bigint
+    );`
+    )
+    .catch(tolerateRace);
+}
+
+/** The store `createRateLimiters` builds on: `RATE_LIMIT_STORE` when set, else 2.1's rule. */
+export function rateLimitStoreOf(
+  env: Pick<Env, 'REDIS_URL'> & Partial<Pick<Env, 'RATE_LIMIT_STORE'>>
+): 'memory' | 'redis' | 'postgres' {
+  return env.RATE_LIMIT_STORE ?? (env.REDIS_URL ? 'redis' : 'memory');
+}
+
+/**
  * The chassis buckets plus the TOOL's own (`toolBuckets`, name → declaration),
  * all built by the same `make`: one store (Redis when REDIS_URL is set, memory
- * otherwise), one key-prefix scheme. A tool bucket can never take a chassis
- * bucket's name — the type refuses it.
+ * otherwise, or the one RATE_LIMIT_STORE names), one key-prefix scheme. A
+ * tool bucket can never take a chassis bucket's name — the type refuses it.
+ * `pool` is the app's pool, read only by `RATE_LIMIT_STORE=postgres`.
  */
 export async function createRateLimiters<TBucket extends string = never>(
-  env: Pick<Env, 'REDIS_URL'> & Partial<Pick<Env, 'CLI_CONNECT_IP_LIMIT_PER_15_MIN'>>,
+  env: Pick<Env, 'REDIS_URL'> & Partial<Pick<Env, 'CLI_CONNECT_IP_LIMIT_PER_15_MIN' | 'RATE_LIMIT_STORE'>>,
   logger: Logger,
-  toolBuckets?: { [K in TBucket]: K extends keyof RateLimiters ? never : BucketDeclaration }
+  toolBuckets?: { [K in TBucket]: K extends keyof RateLimiters ? never : BucketDeclaration },
+  pool?: pg.Pool,
+  /**
+   * Where the limiters' own connection is handed back to be closed when the
+   * boot that made it fails after it (the Redis client; PRDCT-6532).
+   */
+  opened?: Array<() => unknown>
 ): Promise<RateLimiters & Record<TBucket, RateLimiterAbstract>> {
   let make: (prefix: string, points: number, durationSec: number) => RateLimiterAbstract;
+  const store = rateLimitStoreOf(env);
 
-  if (env.REDIS_URL) {
+  if (store === 'postgres') {
+    if (!pool) throw new Error('RATE_LIMIT_STORE=postgres needs the app pool (createRateLimiters pool)');
+    try {
+      await ensureRateLimitTable(pool);
+    } catch (err) {
+      // The insurance below keeps every bucket answering (per instance) while
+      // the table cannot be reached or made; the release step makes it too.
+      logger.error(
+        { err },
+        'postgres rate-limit table could not be ensured; limiting per instance until it exists'
+      );
+    }
+    // One sweep of the shared table is enough for every bucket: the first
+    // limiter built carries the library's timer (every 5 minutes, rows expired
+    // an hour ago; the timer is unref'd, it never holds the process open).
+    let sweeper = true;
+    make = (prefix, points, duration) => {
+      const clearExpiredByTimeout = sweeper;
+      sweeper = false;
+      return new RateLimiterPostgres({
+        storeClient: pool,
+        storeType: 'pool',
+        schemaName: RATE_LIMIT_SCHEMA,
+        tableName: RATE_LIMIT_TABLE,
+        tableCreated: true,
+        clearExpiredByTimeout,
+        keyPrefix: `rl:${prefix}`,
+        points,
+        duration,
+        // If Postgres blips, fail open to memory rather than dropping requests.
+        insuranceLimiter: new RateLimiterMemory({ points, duration })
+      });
+    };
+    logger.info('rate limiting backed by postgres');
+  } else if (store === 'redis') {
+    if (!env.REDIS_URL) throw new Error('RATE_LIMIT_STORE=redis needs REDIS_URL');
     const { Redis } = await import('ioredis');
     const client = new Redis(env.REDIS_URL, { enableOfflineQueue: false });
     client.on('error', (err: Error) => logger.error({ err }, 'redis rate-limit store error'));
+    opened?.push(() => client.disconnect());
     make = (prefix, points, duration) =>
       new RateLimiterRedis({
         storeClient: client,

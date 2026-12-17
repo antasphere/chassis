@@ -21,6 +21,9 @@ import type {
   DemoPassMint,
   DemoPassMinted,
   DemoPassRedeemed,
+  DirectUpload,
+  DirectUploadComplete,
+  DirectUploadInit,
   FileInfo,
   InstanceInfo,
   InvitationAccept,
@@ -946,6 +949,51 @@ export class ChassisClient<TScope extends string> {
       body: body as unknown as RequestInit['body']
     } as RequestInit);
     return this.parse<FileUploaded>(res);
+  }
+
+  /**
+   * Uploads bytes straight to the instance's bucket (PRDCT-6525; the instance
+   * runs `FILES_DIRECT_UPLOAD=true`, else 404 `direct_upload_unavailable`):
+   * the SHA-256 is computed here (Web Crypto), the start answers a presigned
+   * PUT, the bytes go to the bucket with exactly the headers it signed (never
+   * this client's credential or workspace headers), and the completion checks
+   * and records them. Answers what `uploadFile` answers.
+   */
+  async uploadFileDirect(name: string, bytes: Uint8Array | Blob, contentType: string): Promise<FileUploaded> {
+    const buffer = bytes instanceof Uint8Array ? bytes : new Uint8Array(await bytes.arrayBuffer());
+    const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', buffer as BufferSource));
+    const sha256 = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+    const started = await this.startDirectUpload({
+      originalName: name,
+      contentType,
+      sizeBytes: buffer.byteLength,
+      sha256
+    });
+    const put = await this.fetchImpl(started.url, {
+      method: started.method,
+      headers: started.headers,
+      credentials: 'omit',
+      signal: this.signal('download'),
+      body: buffer as unknown as RequestInit['body']
+    } as RequestInit);
+    if (!put.ok) {
+      throw new PlatformApiError(
+        put.status,
+        'direct_upload_put_failed',
+        `The bucket refused the bytes (${put.status})`
+      );
+    }
+    return this.completeDirectUpload({ token: started.token });
+  }
+
+  /** The first half of `uploadFileDirect`: the presigned PUT and the completion token. */
+  startDirectUpload(req: DirectUploadInit): Promise<DirectUpload> {
+    return this.request('POST', '/files/direct-uploads', req);
+  }
+
+  /** The last half of `uploadFileDirect`: check the bytes the PUT left and record the file. */
+  completeDirectUpload(req: DirectUploadComplete): Promise<FileUploaded> {
+    return this.request('POST', '/files/direct-uploads/complete', req);
   }
 
   deleteFile(id: string): Promise<FileInfo> {

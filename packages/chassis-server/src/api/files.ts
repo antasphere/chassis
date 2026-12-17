@@ -3,7 +3,13 @@ import type { Context } from 'hono';
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import type { SQL } from 'drizzle-orm';
-import { fileGetRoute, filesListRoute, fileUploadRoute } from '@antasphere/chassis-contract/routes';
+import {
+  fileDirectUploadCompleteRoute,
+  fileDirectUploadRoute,
+  fileGetRoute,
+  filesListRoute,
+  fileUploadRoute
+} from '@antasphere/chassis-contract/routes';
 import type { Principal } from '@antasphere/chassis-contract';
 import type { DbConn, FileRow } from '@antasphere/chassis-db';
 import type { Env } from '../env.js';
@@ -11,6 +17,7 @@ import type { ScopeRoutes } from './scope-routes.js';
 import type { Logger } from '../logger.js';
 import type { PlatformRegistry } from '../platform/registry.js';
 import type { FileService } from '../files/service.js';
+import { DirectUploadError, type DirectUploadService } from '../files/direct-upload.js';
 import { FileTooLargeError } from '../files/spool.js';
 import { serveBlob } from '../files/serve.js';
 import type { StorageDriver } from '../storage/driver.js';
@@ -56,6 +63,13 @@ export interface FileRouteDeps {
    */
   fileDeleteRoute: ScopeRoutes['fileDeleteRoute'];
   fileInUse: string;
+  /**
+   * Direct uploads (PRDCT-6525): present iff `FILES_DIRECT_UPLOAD=true` on an
+   * S3 driver. Absent, both direct-upload routes answer 404
+   * `direct_upload_unavailable` (they stay mounted: the OpenAPI document does
+   * not depend on the switch).
+   */
+  directUploads?: DirectUploadService | undefined;
 }
 
 export function registerFileRoutes(api: OpenAPIHono, deps: FileRouteDeps): void {
@@ -133,6 +147,73 @@ export function registerFileRoutes(api: OpenAPIHono, deps: FileRouteDeps): void 
       }
       logger.error({ err: e }, 'file upload failed');
       return c.json(err('upload_failed', 'Upload failed'), 400);
+    }
+  });
+
+  // ── Direct uploads (PRDCT-6525). Same middleware as the streamed upload
+  // (auth, non-guest, the write scope: the /files/* uses above); the size and
+  // the price are judged on the announced `sizeBytes` by the gate derived from
+  // the streamed route's declaration (api/direct-upload-gates.ts), the bytes
+  // are recorded by the streamed upload's own tail.
+  const unavailable = () =>
+    err(
+      'direct_upload_unavailable',
+      'This instance does not take direct uploads; send the bytes to POST /files'
+    );
+
+  api.openapi(fileDirectUploadRoute, async (c) => {
+    const direct = deps.directUploads;
+    if (!direct) return c.json(unavailable(), 404);
+    const principal = c.get('principal')!;
+    const body = c.req.valid('json');
+    try {
+      const started = await direct.start({
+        workspaceId: principal.workspaceId,
+        userId: principal.userId,
+        originalName: body.originalName,
+        contentType: body.contentType,
+        sizeBytes: body.sizeBytes,
+        sha256: body.sha256,
+        maxBytes
+      });
+      return c.json(started, 201);
+    } catch (e) {
+      if (e instanceof FileTooLargeError) {
+        return c.json(err('file_too_large', e.message), 413);
+      }
+      throw e;
+    }
+  });
+
+  api.openapi(fileDirectUploadCompleteRoute, async (c) => {
+    const direct = deps.directUploads;
+    if (!direct) return c.json(unavailable(), 404);
+    const principal = c.get('principal')!;
+    const { token } = c.req.valid('json');
+    try {
+      const { file, deduplicated, claims } = await direct.complete({
+        token,
+        workspaceId: principal.workspaceId,
+        userId: principal.userId
+      });
+      // The streamed route's audit row and event, word for word, marked direct.
+      c.set('audit', {
+        action: 'file.upload',
+        resourceType: 'file',
+        resourceId: file.id,
+        metadata: { name: claims.originalName, sizeBytes: file.sizeBytes, deduplicated, direct: true }
+      });
+      registry.events.emit('file.uploaded', {
+        workspaceId: principal.workspaceId,
+        fileId: file.id,
+        sizeBytes: file.sizeBytes
+      });
+      return c.json({ file: toWire(file), deduplicated }, 201);
+    } catch (e) {
+      if (e instanceof DirectUploadError) {
+        return c.json(err(e.code, e.message), 400);
+      }
+      throw e;
     }
   });
 

@@ -1,11 +1,13 @@
-import { migrationStatus, runMigrations } from '@antasphere/chassis-db/migrate';
+import { migrationStatus, runMigrations, type MigrationStatus } from '@antasphere/chassis-db/migrate';
+import type { DbHandle } from '@antasphere/chassis-db';
 import { and, count, eq, isNull } from 'drizzle-orm';
 import type { Hono } from 'hono';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type { z } from 'zod';
 import { APIError } from 'better-auth/api';
 import { AccountDeletionService, LastOwnerError } from './accounts/index.js';
-import { ErasureLog } from './accounts/index.js';
+import { ErasureLog, StorageErasureLog, type ErasureRecord } from './accounts/index.js';
 import { createApiApp } from './api/create-api.js';
 import { buildPepperRegistry } from './apikeys/index.js';
 import { ApiKeyService } from './apikeys/index.js';
@@ -19,8 +21,9 @@ import {
   buildPasswordResetEmail,
   buildVerifyEmailEmail
 } from './email/index.js';
-import { hubConfig, parseEnv } from './env.js';
+import { hubConfig, parseEnv, type ToolEnv } from './env.js';
 import { createAuth, mcpResourceUrl, type AccountEvent } from './identity/index.js';
+import type { Auth } from './identity/better-auth.js';
 import { HUB_SSO_CONNECT_SCOPE, HubSsoService } from './identity/index.js';
 import { HubGrantService } from './identity/index.js';
 import { HubLogoutService } from './identity/index.js';
@@ -32,8 +35,15 @@ import { preflightSigningKey } from './identity/index.js';
 import { mcpRoutes } from './mcp/index.js';
 import { wellKnownRoutes } from './routes/index.js';
 import { instanceSettings, user as userTable, workspaceMembers, workspaces } from '@antasphere/chassis-db';
-import { FileService } from './files/index.js';
-import { createJobs, DEFAULT_USAGE_RETRY, PgBossUsageSink, type UsageRetry } from './jobs/index.js';
+import { DIRECT_UPLOAD_STAGING_PREFIX, FileService } from './files/index.js';
+import {
+  createJobs,
+  DEFAULT_USAGE_RETRY,
+  ensureRuntimeTables,
+  PgBossUsageSink,
+  type JobDeclaration,
+  type UsageRetry
+} from './jobs/index.js';
 import {
   assertToolEntitlements,
   describeHubClockSkew,
@@ -44,9 +54,15 @@ import {
   HubMachineToken,
   HubUsagePoster
 } from './entitlements/index.js';
-import { createLogger } from './logger.js';
-import { createStorageDriver } from './storage/index.js';
-import { createRateLimiters, makeClientIp, rateLimit } from './middleware/index.js';
+import { createLogger, type Logger } from './logger.js';
+import { createStorageDriver, supportsDirectUpload, type StorageDriver } from './storage/index.js';
+import {
+  createRateLimiters,
+  ensureRateLimitTable,
+  makeClientIp,
+  rateLimit,
+  rateLimitStoreOf
+} from './middleware/index.js';
 import { hstsValue } from './middleware/index.js';
 import { createMetrics } from './observability/index.js';
 import { createOtel } from './observability/index.js';
@@ -98,40 +114,57 @@ export async function bootPlatform<
   source: NodeJS.ProcessEnv = process.env,
   overrides: BootOverrides<TToolOverrides> = {}
 ): Promise<BootResult<TEnvShape, TDomain, TEvents>> {
-  assertToolIdentity(tool.identity);
-  assertToolCopy(tool.copy);
-  const env = parseEnv<TEnvShape>(source, {
-    version: tool.runtime.version,
-    ...(tool.env ? { extension: tool.env } : {})
-  });
-  const logger = createLogger(env);
+  // A boot that throws closes, newest first, everything it had opened
+  // (PRDCT-6532): the pools, pg-boss, the fleet reader's timer, the tracer,
+  // its entry in the uncaught-exception handler. A function host retries a
+  // failed cold start at the next request, and each retry must start from
+  // nothing left behind. A step that already closed something before its
+  // throw (the named refusals end the pool) is closed again harmlessly.
+  const opened: Array<() => unknown> = [];
+  try {
+    return await assemblePlatform(tool, source, overrides, opened);
+  } catch (err) {
+    for (const close of opened.reverse()) {
+      try {
+        await close();
+      } catch {
+        // already closed, or closing failed: the boot's own error is the one to report
+      }
+    }
+    throw err;
+  }
+}
+
+async function assemblePlatform<
+  TEnvShape extends z.ZodRawShape,
+  TDomain,
+  TBuckets extends string,
+  TEvents,
+  TToolOverrides
+>(
+  tool: ToolDefinition<TEnvShape, TDomain, TBuckets, TEvents, TToolOverrides>,
+  source: NodeJS.ProcessEnv,
+  overrides: BootOverrides<TToolOverrides>,
+  opened: Array<() => unknown>
+): Promise<BootResult<TEnvShape, TDomain, TEvents>> {
+  const { env, logger, lockUrl } = prepare(tool, source);
   const state = createRuntimeState();
 
   logger.info({ serviceRole: env.SERVICE_ROLE, nodeEnv: env.NODE_ENV }, 'booting');
 
   state.reason = 'connecting to database';
-  const db = tool.db(env.DATABASE_URL);
-  // createDb already survives an idle connection ended by the server (a
-  // Postgres restart); this listener is only what makes it visible in the log.
-  db.pool.on('error', (err) =>
-    logger.warn(
-      { err },
-      'postgres ended an idle pooled connection; the pool opens a new one on the next query'
-    )
-  );
-  // The checked-out case (PRDCT-3583): createDb keeps it from reaching the
-  // process; this is what makes it visible, for as long as a client is out.
-  const logCheckedOut = (err: Error) =>
-    logger.error(
-      { err },
-      'postgres ended a checked-out connection; its query or transaction fails and the pool drops it'
-    );
-  db.pool.on('acquire', (client) => client.on('error', logCheckedOut));
-  db.pool.on('release', (_err, client) => client.off('error', logCheckedOut));
+  const db = openDb(tool, env.DATABASE_URL, env, source, logger);
+  opened.push(() => db.pool.end());
   // The last resort: an exception nothing caught closes this replica's
   // surface (503 service_closed, as a refused tombstone does) instead of
-  // ending the process with every request in flight.
-  closeOnUncaughtException(state, logger);
+  // ending the process with every request in flight; UNCAUGHT_EXCEPTION=exit
+  // ends the process instead, for a host that starts a fresh one (PRDCT-6525).
+  opened.push(
+    closeOnUncaughtException(state, logger, {
+      mode: env.UNCAUGHT_EXCEPTION,
+      ...(overrides.uncaughtExit ? { exit: overrides.uncaughtExit } : {})
+    })
+  );
   await db.pool.query('SELECT 1');
   logger.info('database reachable');
 
@@ -148,7 +181,7 @@ export async function bootPlatform<
   // count-based status called it "current". Refuse readiness instead: the
   // schema is ahead of the code, and the newer version's share links and
   // rows are exactly what the older code would corrupt.
-  const preStatus = await migrationStatus({ connectionString: env.DATABASE_URL, migrationsFolder });
+  const preStatus = await migrationStatus({ connectionString: lockUrl, migrationsFolder });
   if (preStatus.downgrade) {
     migrationsPending = true;
     state.reason =
@@ -159,7 +192,7 @@ export async function bootPlatform<
   } else if (env.AUTO_MIGRATE) {
     state.reason = 'applying migrations';
     await runMigrations({
-      connectionString: env.DATABASE_URL,
+      connectionString: lockUrl,
       migrationsFolder,
       log: (msg) => logger.info({ scope: 'migrate' }, msg)
     });
@@ -275,6 +308,29 @@ export async function bootPlatform<
     );
   }
 
+  // One-workspace mode (WORKSPACE_MODE=single, PRDCT-6525): an instance that
+  // already holds several workspaces cannot be one, so the boot refuses it,
+  // as the edition-flip guard refuses (the pool closed, a throw). None (before
+  // setup) or one boots. Read once migrations are applied; a schema still
+  // pending has no workspaces table to count, and refuses readiness anyway.
+  if (env.WORKSPACE_MODE === 'single') {
+    let held = 0;
+    try {
+      const [row] = await db.db.select({ n: count() }).from(workspaces);
+      held = row?.n ?? 0;
+    } catch (cause) {
+      if (!migrationsPending) throw cause;
+    }
+    if (held > 1) {
+      const message =
+        `refusing to boot: WORKSPACE_MODE=single but this instance holds ${held} workspaces. ` +
+        'Set WORKSPACE_MODE=multi, or remove workspaces until one remains.';
+      logger.error({ workspaces: held }, message);
+      await db.pool.end();
+      throw new Error(message);
+    }
+  }
+
   // The first-boot claim credential (PRDCT-1347): SETUP_TOKEN, or a token
   // generated into the data volume while the instance is unclaimed. A boot
   // that cannot read the stamp (pending migrations, pre-stamp schema) is
@@ -346,8 +402,17 @@ export async function bootPlatform<
   // workspace data and survive the delete (ADR 006). The connection string
   // feeds the dedicated advisory-lock clients that serialize last-owner
   // removals (the migration-lock pattern).
-  const erasureLog = new ErasureLog(env.DATA_DIR, logger, authSecret);
-  const accountDeletion = new AccountDeletionService(db.db, audit, logger, env.DATABASE_URL, erasureLog);
+  //
+  // ERASURE_LOG_STORE=storage (PRDCT-6525) keeps the record in the storage
+  // driver's bucket, so the driver is BUILT here, before the record, in that
+  // mode only: its construction does no I/O (an S3 client object, or a path
+  // join for the local driver), and its probe stays where it was, below. The
+  // default (`data-dir`) builds nothing earlier than before.
+  const earlyStorage = env.ERASURE_LOG_STORE === 'storage' ? createStorageDriver(env) : null;
+  const erasureLog: ErasureRecord = earlyStorage
+    ? new StorageErasureLog(earlyStorage, env.DATA_DIR, logger, authSecret)
+    : new ErasureLog(env.DATA_DIR, logger, authSecret);
+  const accountDeletion = new AccountDeletionService(db.db, audit, logger, lockUrl, erasureLog);
 
   // The event bus exists before auth so identity-layer hooks can publish:
   // `user.created` fires from Better Auth's databaseHooks.user.create.after,
@@ -591,10 +656,18 @@ export async function bootPlatform<
   const fleetOrigins = hub
     ? new FleetOrigins({ issuerUrl: hub.issuerUrl, logger, dials: overrides.fleetOriginsDials })
     : null;
+  // HUB_FLEET_READ=lazy (PRDCT-6525): the read starts and the boot goes on,
+  // so a cold start never waits on the hub; every reader that decides on the
+  // list (the webhook policy's three checks, the sibling connect and call)
+  // awaits the first read through `fleetRead` instead.
+  const lazyFleet = env.HUB_FLEET_READ === 'lazy';
   if (fleetOrigins) {
-    await fleetOrigins.refresh();
+    if (lazyFleet) void fleetOrigins.refresh();
+    else await fleetOrigins.refresh();
     fleetOrigins.start({ isDraining: () => state.draining });
+    opened.push(() => fleetOrigins.stop());
   }
+  const fleetRead = fleetOrigins && lazyFleet ? () => fleetOrigins.whenRead() : undefined;
   const webhooks = new WebhookService({
     db: db.db,
     logger,
@@ -611,7 +684,8 @@ export async function bootPlatform<
     publicBaseUrl: env.PUBLIC_BASE_URL,
     catalog: webhookCatalog,
     dials: overrides.webhookDials,
-    fetchOptions: overrides.webhookFetch
+    fetchOptions: overrides.webhookFetch,
+    fleetRead
   });
 
   // The live user-scoped federation stack (cloud only, internal/federation.md):
@@ -632,7 +706,7 @@ export async function bootPlatform<
         tokenResource: hubTokenResource,
         key: async () =>
           ((await auth.$context) as unknown as { secretConfig?: string }).secretConfig ?? authSecret,
-        connectionString: env.DATABASE_URL,
+        connectionString: lockUrl,
         logger,
         dials: {
           accessSkewMs: hubDials.accessSkewMs,
@@ -648,7 +722,10 @@ export async function bootPlatform<
   // in the background before they expire (PRDCT-3584), so a request never
   // waits on the hub's token endpoint when the sweep got there first. The
   // timer never holds the process open and pauses while draining.
-  hubGrant?.startSweep({ isDraining: () => state.draining });
+  const grantSweep = hubGrant?.startSweep({ isDraining: () => state.draining });
+  // A boot that fails after this point stops the timer (PRDCT-6532): a
+  // function host retries a failed cold start, one timer per retry otherwise.
+  if (grantSweep) opened.push(() => grantSweep.stop());
   // RP-initiated logout against the hub (SL-2, cloud only): builds the
   // end-session URL /sso/logout returns. Same key seam as the grant store
   // (it only decrypts if a future Better Auth starts encrypting id_tokens);
@@ -746,6 +823,7 @@ export async function bootPlatform<
           grant: hubGrant,
           issuerUrl: hub.issuerUrl,
           fleet: fleetOrigins,
+          fleetWait: fleetRead,
           logger,
           timeoutMs: hubDials.tokenTimeoutMs,
           fetchImpl: overrides.siblingFetch
@@ -786,7 +864,7 @@ export async function bootPlatform<
     getTool: () => domainRef.current,
     instanceName: tool.identity.displayName,
     sibling: siblingConnector,
-    connectionString: env.DATABASE_URL
+    connectionString: lockUrl
   });
   const jobs = await createJobs(
     env,
@@ -796,13 +874,11 @@ export async function bootPlatform<
     overrides.usageDownstream ?? hubUsagePoster ?? new NoopUsageSink(),
     auth,
     audit,
-    [
-      ...webhookJobs(webhooks, logger, env.WEBHOOK_DELIVERY_RETENTION_DAYS),
-      ...connectionJobs(connections, logger, env.WEBHOOK_DELIVERY_RETENTION_DAYS),
-      ...(tool.jobs?.({ env, db: db.db, logger, getTool: () => domainRef.current }) ?? [])
-    ],
-    usageRetry
+    jobDeclarations(tool, { env, db, logger, webhooks, connections, getTool: () => domainRef.current }),
+    usageRetry,
+    { lockUrl }
   );
+  opened.push(() => jobs.stop());
   webhooks.attach(jobs.boss);
   webhooks.bindBus(events.chassisView());
   // The tool's billing-rail declarations (slot 22), asserted once here: a
@@ -892,7 +968,7 @@ export async function bootPlatform<
     entitlements: seams.entitlements,
     usage: seams.usage,
     events,
-    workspaces: new WorkspaceService(db.db)
+    workspaces: new WorkspaceService(db.db, { single: env.WORKSPACE_MODE === 'single' })
   });
 
   // API-key pepper registry (ADR 008): version 1 is the AUTH_SECRET-derived
@@ -908,7 +984,7 @@ export async function bootPlatform<
   const apiKeys = new ApiKeyService(db.db, pepperRegistry, tool.identity.apiKeyPrefix, cachedReconcile);
   // Storage: probed at boot — /readyz stays red on an unwritable volume.
   state.reason = 'probing storage';
-  const storage = createStorageDriver(env);
+  const storage = earlyStorage ?? createStorageDriver(env);
   await storage.healthcheck();
   logger.info({ driver: storage.name }, 'storage writable');
   const fileService = new FileService(db.db, storage, join(env.DATA_DIR, 'tmp'), logger);
@@ -962,7 +1038,8 @@ export async function bootPlatform<
   const domain = tool.services(serviceCore);
   domainRef.current = domain;
 
-  const limiters = await createRateLimiters<TBuckets>(env, logger, tool.rateLimiters);
+  // The app's pool: read only by RATE_LIMIT_STORE=postgres (PRDCT-6525).
+  const limiters = await createRateLimiters<TBuckets>(env, logger, tool.rateLimiters, db.pool, opened);
   const core: PlatformCore<TEnvShape, TBuckets, TEvents, TToolOverrides> = { ...serviceCore, limiters };
 
   // OAuth-bearer verification: local JWKS (we minted the token) + live
@@ -1037,6 +1114,7 @@ export async function bootPlatform<
 
   // Observability: tracing (exporterless = zero phone-home) + Prometheus.
   const otel = await createOtel(env, logger, { serviceName: tool.identity.otelServiceName });
+  opened.push(() => otel.shutdown());
   const metrics = createMetrics(db.db, jobs.boss);
   // The counters of the seams that talk to the hub join the app registry so
   // a degraded hub, dying grants, a rail that rejects everything or usage
@@ -1084,6 +1162,11 @@ export async function bootPlatform<
     }
   });
 
+  // The bucket's origin, while direct uploads are on: the dashboard's page
+  // sends the bytes there, and its policy allows nothing but itself
+  // otherwise. Read from a presigned address (signed locally, nothing is
+  // sent), so it is exactly the origin the starts will answer.
+  const cspConnectSrc = await directUploadOrigins(env, storage);
   const app = await createApp({
     logger,
     state,
@@ -1115,7 +1198,8 @@ export async function bootPlatform<
     hsts: hstsValue(env),
     rootMiddleware: tool.app?.rootMiddleware?.(env),
     cspFrameSrc: tool.app?.cspFrameSrc?.(env) ?? [],
-    cspImgSrc: tool.app?.cspImgSrc?.(env) ?? []
+    cspImgSrc: tool.app?.cspImgSrc?.(env) ?? [],
+    cspConnectSrc
   });
   rootApp.current = app;
 
@@ -1147,4 +1231,255 @@ export async function bootPlatform<
     docsSource,
     tool: domain
   };
+}
+
+/** A variable present in the source with a non-blank value (the env schema reads a blank one as unset). */
+function isSet(value: string | undefined): boolean {
+  return value !== undefined && value.trim() !== '';
+}
+
+/** The first steps of a boot and of a release: the definition checked, the env parsed, the logger, the lock address. */
+function prepare<TEnvShape extends z.ZodRawShape, TDomain, TBuckets extends string, TEvents, TToolOverrides>(
+  tool: ToolDefinition<TEnvShape, TDomain, TBuckets, TEvents, TToolOverrides>,
+  source: NodeJS.ProcessEnv
+): { env: ToolEnv<TEnvShape>; logger: Logger; lockUrl: string } {
+  assertToolIdentity(tool.identity);
+  assertToolCopy(tool.copy);
+  const env = parseEnv<TEnvShape>(source, {
+    version: tool.runtime.version,
+    ...(tool.env ? { extension: tool.env } : {})
+  });
+  const logger = createLogger(env);
+  // The address of whatever holds ONE server session (PRDCT-6525): the
+  // session advisory locks (migrations, the job install, last-owner, hub
+  // grant, connections). A transaction-mode pooler hands each transaction to
+  // any server connection, so a session lock taken through it guards
+  // nothing; DATABASE_DIRECT_URL goes around the pooler. Unset: the one
+  // address serves both, as in 2.1.
+  const lockUrl = env.DATABASE_DIRECT_URL ?? env.DATABASE_URL;
+  return { env, logger, lockUrl };
+}
+
+/** The SHA-256 of no bytes, base64: what the origin probe's presign signs. */
+const EMPTY_SHA256_BASE64 = '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
+
+/**
+ * The bucket origin a browser sends direct uploads to, or none while the
+ * switch is off (the dashboard's policy is then the same as before, byte for
+ * byte).
+ */
+export async function directUploadOrigins(
+  env: { FILES_DIRECT_UPLOAD?: boolean | undefined },
+  storage: StorageDriver
+): Promise<string[]> {
+  if (!env.FILES_DIRECT_UPLOAD || !supportsDirectUpload(storage)) return [];
+  const { url } = await storage.presignPut(`${DIRECT_UPLOAD_STAGING_PREFIX}csp-origin`, {
+    contentType: 'application/octet-stream',
+    sizeBytes: 0,
+    sha256Base64: EMPTY_SHA256_BASE64,
+    expiresInSeconds: 1
+  });
+  return [new URL(url).origin];
+}
+
+/** The tool's pool and drizzle handle on `url`, sized and logged. */
+function openDb<TEnvShape extends z.ZodRawShape, TDomain, TBuckets extends string, TEvents, TToolOverrides>(
+  tool: ToolDefinition<TEnvShape, TDomain, TBuckets, TEvents, TToolOverrides>,
+  url: string,
+  env: ToolEnv<TEnvShape>,
+  source: NodeJS.ProcessEnv,
+  logger: Logger
+): DbHandle {
+  const db = tool.db(url, { poolMax: env.DATABASE_POOL_MAX });
+  // A tool's `db` written for 2.1 ignores the second argument: the size is
+  // set on the built pool, which pg-pool reads at every checkout (`_isFull`,
+  // pg-pool 3.14.0 index.js:120). Only when the variable is SET: a tool that
+  // sizes its own pool and sets nothing keeps the size it chose.
+  if (isSet(source.DATABASE_POOL_MAX) && db.pool.options.max !== env.DATABASE_POOL_MAX) {
+    db.pool.options.max = env.DATABASE_POOL_MAX;
+  }
+  // createDb already survives an idle connection ended by the server (a
+  // Postgres restart); this listener is only what makes it visible in the log.
+  db.pool.on('error', (err) =>
+    logger.warn(
+      { err },
+      'postgres ended an idle pooled connection; the pool opens a new one on the next query'
+    )
+  );
+  // The checked-out case (PRDCT-3583): createDb keeps it from reaching the
+  // process; this is what makes it visible, for as long as a client is out.
+  const logCheckedOut = (err: Error) =>
+    logger.error(
+      { err },
+      'postgres ended a checked-out connection; its query or transaction fails and the pool drops it'
+    );
+  db.pool.on('acquire', (client) => client.on('error', logCheckedOut));
+  db.pool.on('release', (_err, client) => client.off('error', logCheckedOut));
+  return db;
+}
+
+/**
+ * Every job the runtime installs beside the chassis's own, in the one order
+ * a boot and a release share: the webhooks' four queues, the connections'
+ * purge, then the tool's `jobs` slot.
+ */
+function jobDeclarations<
+  TEnvShape extends z.ZodRawShape,
+  TDomain,
+  TBuckets extends string,
+  TEvents,
+  TToolOverrides
+>(
+  tool: ToolDefinition<TEnvShape, TDomain, TBuckets, TEvents, TToolOverrides>,
+  deps: {
+    env: ToolEnv<TEnvShape>;
+    db: DbHandle;
+    logger: Logger;
+    webhooks: WebhookService;
+    connections: ConnectionService<TDomain>;
+    getTool: () => TDomain | null;
+  }
+): JobDeclaration[] {
+  const { env, db, logger, webhooks, connections, getTool } = deps;
+  return [
+    ...webhookJobs(webhooks, logger, env.WEBHOOK_DELIVERY_RETENTION_DAYS),
+    ...connectionJobs(connections, logger, env.WEBHOOK_DELIVERY_RETENTION_DAYS),
+    ...(tool.jobs?.({ env, db: db.db, logger, getTool }) ?? [])
+  ];
+}
+
+/** What the release step did (docs/functions-profile-contract.md §4). */
+export interface ReleaseReport {
+  /** `applied`: how many migrations this run applied; `onDisk`: how many the image ships. */
+  migrations: { applied: number; onDisk: number };
+  /** Every queue installed, chassis and tool, in install order. */
+  queues: string[];
+  tookMs: number;
+}
+
+/** How many of the image's migrations the database has not applied. */
+function pendingCount(status: MigrationStatus): number {
+  return status.onDisk - (status.applied - status.unknownApplied);
+}
+
+/**
+ * The handlers the release builds are never run (no poller, no `runDue`):
+ * what only a handler reads stands here, and says so if anything ever reads it.
+ */
+const RELEASE_RUNS_NO_HANDLER = new Proxy(
+  {},
+  {
+    get(_target, key) {
+      throw new Error(`release: a job handler reached ${String(key)}, but the release step runs none`);
+    }
+  }
+);
+
+/**
+ * The release step (PRDCT-6525): once per deploy, before traffic. With the
+ * DIRECT address when set (`DATABASE_DIRECT_URL`), for everything it opens:
+ * the migrations under their advisory lock, then the job runtime's install
+ * exactly as a worker boot runs it (pg-boss's schema, every queue, schedule
+ * and queue option, chassis and tool, in order, under the install lock),
+ * then the runtime tables (`chassis_runtime`). It registers no poller,
+ * builds no HTTP app, reads no hub, and closes pg-boss and every pool it
+ * opened before it answers. `AUTO_MIGRATE` and `SERVICE_ROLE` are ignored.
+ * Throws on any failure, a database ahead of the image included: the deploy
+ * must stop.
+ */
+export async function releasePlatform<
+  TEnvShape extends z.ZodRawShape,
+  TDomain,
+  TBuckets extends string,
+  TEvents,
+  TToolOverrides
+>(
+  tool: ToolDefinition<TEnvShape, TDomain, TBuckets, TEvents, TToolOverrides>,
+  source: NodeJS.ProcessEnv = process.env,
+  overrides: BootOverrides<TToolOverrides> = {}
+): Promise<ReleaseReport> {
+  const started = Date.now();
+  const { env, logger, lockUrl } = prepare(tool, source);
+  logger.info('release: migrations, then the job runtime install');
+  const db = openDb(tool, lockUrl, env, source, logger);
+  let jobs: Awaited<ReturnType<typeof createJobs>> | undefined;
+  try {
+    const migrationsFolder = tool.runtime.findMigrationsDir();
+    const before = await migrationStatus({ connectionString: lockUrl, migrationsFolder });
+    if (before.downgrade) {
+      throw new Error(
+        `release refused: the database is AHEAD of this image: ${before.unknownApplied} applied migration(s) ` +
+          'this version does not ship (a downgrade, or edited migration files); deploy the version that applied them'
+      );
+    }
+    await runMigrations({
+      connectionString: lockUrl,
+      migrationsFolder,
+      log: (msg) => logger.info({ scope: 'migrate' }, msg)
+    });
+    const after = await migrationStatus({ connectionString: lockUrl, migrationsFolder });
+
+    // What the declarations need, built and never started: the webhook and
+    // connection services (their queues and options), the tool's slot. The
+    // secret boxes they hold open nothing here; a key of the moment stands
+    // in when AUTH_SECRET is unset, so the release writes nothing to DATA_DIR.
+    const authSecret = env.AUTH_SECRET ?? randomBytes(32).toString('hex');
+    const email = overrides.email ?? createEmailDriver(env, logger);
+    const webhooks = new WebhookService({
+      db: db.db,
+      logger,
+      authSecret,
+      identity: tool.identity,
+      version: tool.runtime.version,
+      policy: {
+        allowPrivateNetworks: env.WEBHOOKS_ALLOW_PRIVATE_NETWORKS,
+        httpsOnly: env.EDITION === 'cloud'
+      },
+      email,
+      brand: { name: tool.identity.displayName, tagline: tool.copy.mail.tagline },
+      publicBaseUrl: env.PUBLIC_BASE_URL,
+      catalog: buildWebhookCatalog(tool.webhooks),
+      dials: overrides.webhookDials
+    });
+    const connections = new ConnectionService<TDomain>({
+      db: db.db,
+      logger,
+      authSecret,
+      publicBaseUrl: env.PUBLIC_BASE_URL,
+      catalog: buildConnectionCatalog(tool.connections),
+      getTool: () => null,
+      instanceName: tool.identity.displayName,
+      sibling: null,
+      connectionString: lockUrl
+    });
+    jobs = await createJobs(
+      // pg-boss on the direct address too: the release is one process, once.
+      { ...env, DATABASE_URL: lockUrl },
+      db.db,
+      db.pool,
+      logger,
+      new NoopUsageSink(),
+      RELEASE_RUNS_NO_HANDLER as Auth,
+      new AuditService(db.db, logger),
+      jobDeclarations(tool, { env, db, logger, webhooks, connections, getTool: () => null }),
+      { ...DEFAULT_USAGE_RETRY, ...overrides.usageRetry },
+      { lockUrl, mode: 'release' }
+    );
+    await ensureRuntimeTables(db.pool);
+    // The shared rate-limit counters' table, when this instance counts in
+    // Postgres (RATE_LIMIT_STORE=postgres): created here, before traffic, so
+    // no cold start has to.
+    if (rateLimitStoreOf(env) === 'postgres') await ensureRateLimitTable(db.pool);
+
+    const report: ReleaseReport = {
+      migrations: { applied: pendingCount(before) - pendingCount(after), onDisk: after.onDisk },
+      queues: [...jobs.queues],
+      tookMs: Date.now() - started
+    };
+    logger.info({ release: report }, 'release: done');
+    return report;
+  } finally {
+    await jobs?.stop().catch((err: unknown) => logger.warn({ err }, 'release: pg-boss did not stop cleanly'));
+    await db.pool.end().catch(() => {});
+  }
 }

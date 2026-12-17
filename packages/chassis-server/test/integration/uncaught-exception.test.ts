@@ -67,4 +67,21 @@ describe('the booted app', () => {
     expect(ready.status).toBe(503);
     expect((await app.app.request('/healthz')).status).toBe(200);
   });
+
+  it('UNCAUGHT_EXCEPTION=exit: the boot ends the process with 1 instead of closing (PRDCT-6525)', async () => {
+    const exits: number[] = [];
+    const exiting = await createTestApp(
+      await createDatabase(container, 'uncaught_exception_exit'),
+      { UNCAUGHT_EXCEPTION: 'exit' },
+      { uncaughtExit: (code: number) => exits.push(code) }
+    );
+    try {
+      lastResort(new Error('a listener nobody attached, again'));
+      expect(exits).toEqual([1]);
+      expect(exiting.state.closed).toBeNull();
+      expect((await exiting.app.request('/readyz')).status).toBe(200);
+    } finally {
+      await exiting.stop();
+    }
+  });
 });

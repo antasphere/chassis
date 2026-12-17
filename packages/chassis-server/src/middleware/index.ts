@@ -9,6 +9,8 @@ export {
   resolveSessionPrincipal
 } from './auth-context.js';
 export {
+  RATE_LIMIT_SCHEMA,
+  RATE_LIMIT_TABLE,
   type BucketDeclaration,
   type ClientIpFn,
   type QuotaDecision,
@@ -17,10 +19,12 @@ export {
   createRateLimiters,
   createRequestQuota,
   emailKeyOf,
+  ensureRateLimitTable,
   makeClientIp,
   principalBucketKey,
   quotaHeaderEntries,
-  rateLimit
+  rateLimit,
+  rateLimitStoreOf
 } from './rate-limit.js';
 export { requestId } from './request-id.js';
 export { type ScopeAllowlistOptions, type ScopeRule, createScopeAllowlist, looksLikeJwt } from './scopes.js';

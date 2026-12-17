@@ -142,7 +142,7 @@ export interface ConnectionServiceDeps<TDomain = unknown> {
   instanceName: string;
   /** The sibling connect's conversations (PRDCT-3774); null on an instance that is not on a hub. */
   sibling?: SiblingConnector | null | undefined;
-  /** `DATABASE_URL`: the sibling connect's lock takes a dedicated connection, never one of the pool. */
+  /** `DATABASE_DIRECT_URL` when set, else `DATABASE_URL`: the sibling connect's lock takes a dedicated connection, never one of the pool. */
   connectionString: string;
   /** How long the lock's dedicated connection may live (the connect's budget plus headroom by default). */
   lockWatchdogMs?: number | undefined;
@@ -525,6 +525,8 @@ export class ConnectionService<TDomain = unknown> {
    */
   async connectSibling(actor: ConnectionActor, key: string): Promise<Connection> {
     const { declared, connector } = this.siblingOf(key);
+    const settling = connector.fleetSettling();
+    if (settling) await settling;
     const tool = this.siblingTool(connector, declared.toolSlug);
     const centralAccountId = await this.centralAccountOf(actor.workspaceId);
     const lock = await this.lockSource(actor.workspaceId, key);
@@ -620,6 +622,9 @@ export class ConnectionService<TDomain = unknown> {
    */
   async disconnectSibling(actor: ConnectionActor, key: string): Promise<Connection> {
     const { declared, connector } = this.siblingOf(key);
+    // Before the lock: a lazy fleet read is waited for with nothing held.
+    const settling = connector.fleetSettling();
+    if (settling) await settling;
     const lock = await this.lockSource(actor.workspaceId, key);
     try {
       const existing = await this.row(actor.workspaceId, key);

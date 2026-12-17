@@ -1,8 +1,10 @@
 import type { z } from 'zod';
-import { bootPlatform } from './boot.js';
+import { bootPlatform, releasePlatform, type ReleaseReport } from './boot.js';
 import type { BootOverrides, BootResult, ToolDefinition } from './tool-definition.js';
 
 export { type AppDeps, createApp, postgresErrorCode } from './app.js';
+export type { ReleaseReport } from './boot.js';
+export type { RunDueOptions, RunDueReport } from './jobs/run-due.js';
 export type { ExportEntriesFn, ExportEntry } from './api/export.js';
 export {
   EMPTY_TOOL_ENTITLEMENTS,
@@ -44,6 +46,15 @@ export interface Platform<TEnvShape extends z.ZodRawShape, TDomain, TEvents, TTo
     source?: NodeJS.ProcessEnv,
     overrides?: BootOverrides<TToolOverrides>
   ) => Promise<BootResult<TEnvShape, TDomain, TEvents>>;
+  /**
+   * The release step (PRDCT-6525), once per deploy before traffic: the
+   * migrations under their lock, then the job runtime's install (pg-boss's
+   * schema, every queue and schedule, the runtime tables), on
+   * `DATABASE_DIRECT_URL` when set; then everything it opened is closed. It
+   * serves nothing and runs no job; `AUTO_MIGRATE` and `SERVICE_ROLE` are
+   * ignored. Throws on any failure.
+   */
+  release: (source?: NodeJS.ProcessEnv, overrides?: BootOverrides<TToolOverrides>) => Promise<ReleaseReport>;
 }
 
 /**
@@ -60,7 +71,10 @@ export function createPlatform<
 >(
   tool: ToolDefinition<TEnvShape, TDomain, TBuckets, TEvents, TToolOverrides>
 ): Platform<TEnvShape, TDomain, TEvents, TToolOverrides> {
-  return { boot: (source, overrides) => bootPlatform(tool, source, overrides) };
+  return {
+    boot: (source, overrides) => bootPlatform(tool, source, overrides),
+    release: (source, overrides) => releasePlatform(tool, source, overrides)
+  };
 }
 export type {
   MembershipRemovalContext,
