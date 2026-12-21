@@ -32,6 +32,13 @@ export {
   type RefusalReason,
   refusalDescription
 } from './hub-grant.js';
+export {
+  type HubAccountRow,
+  type HubAccountRowRank,
+  hubSignedInAt,
+  pickHubAccountRow,
+  readHubAccountRow
+} from './hub-account-row.js';
 export { HubJwtVerifier } from './hub-jwt.js';
 export { HubLogoutService, hintCookieClearHeader } from './hub-logout.js';
 export { projectOrgMembership } from './hub-projection.js';

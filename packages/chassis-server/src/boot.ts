@@ -738,7 +738,9 @@ async function assemblePlatform<
         key: async () =>
           ((await auth.$context) as unknown as { secretConfig?: string }).secretConfig ?? authSecret,
         logger,
-        discoveryTimeoutMs: hubDials.orgsTimeoutMs
+        discoveryTimeoutMs: hubDials.orgsTimeoutMs,
+        // An expired stored id_token is never presented: the person's own grant renews one (PRDCT-6831).
+        ...(hubGrant ? { renewIdentityToken: (userId: string) => hubGrant.renewIdentityToken(userId) } : {})
       })
     : undefined;
   // The ONE as-the-user hub client: the reconciler's GET /orgs reads and

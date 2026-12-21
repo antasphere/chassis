@@ -166,6 +166,8 @@ interface RefreshTokenRecord {
   rotatedOut: boolean;
   /** The grant's scopes: a refresh re-mints EXACTLY these, never more. */
   scope: string;
+  /** The sign-in's fixture, carried along the rotations: a refresh's id_token names the same person and `sid`. */
+  fixture?: HubUserFixture | undefined;
 }
 
 /** One row of the fake's price book (the hub's `tool_prices`, reduced to what the price rule reads). */
@@ -297,6 +299,13 @@ export class FakeHub {
   introspectDelayMs = 0;
   /** Lifetime of newly minted access tokens (seconds). */
   accessTokenTtlSeconds = 900;
+  /**
+   * Lifetime of newly minted id_tokens (seconds), both grants. Unset: the fixture's `expiresInSeconds`,
+   * else 3600 — so a test can make a sign-in's id_token expire without touching the access token's.
+   */
+  idTokenTtlSeconds: number | undefined = undefined;
+  /** The refresh grant answers without an id_token even when the grant's scope holds `openid`. */
+  refreshOmitsIdToken = false;
 
   /** Every GET /api/v1/teams request: the presented Authorization header and the org it named. */
   readonly teamsRequests: Array<{ auth: string | null; orgId: string | null }> = [];
@@ -1443,7 +1452,7 @@ export class FakeHub {
       resource && !fixture.overrides?.forceOpaque
         ? await this.accessToken(fixture, resource, grantScope)
         : `opaque_${randomUUID()}`;
-    const refreshToken = this.mintRefreshToken(fixture.sub, clientId, grantScope);
+    const refreshToken = this.mintRefreshToken(fixture.sub, clientId, grantScope, fixture);
     return sendJson(res, 200, {
       access_token: accessToken,
       id_token: await this.idToken(fixture, clientId),
@@ -1528,7 +1537,7 @@ export class FakeHub {
       });
     }
     record.rotatedOut = true;
-    const rotated = this.mintRefreshToken(record.sub, record.clientId, record.scope);
+    const rotated = this.mintRefreshToken(record.sub, record.clientId, record.scope, record.fixture);
     // The slow-but-alive hub: the rotation above is committed and the
     // answer never leaves. Whoever presented `presented` now holds a
     // rotated-out token without knowing it.
@@ -1542,8 +1551,18 @@ export class FakeHub {
             record.scope
           )
         : `opaque_${randomUUID()}`;
+      // The real hub answers an id_token beside the access token when the grant holds `openid`, naming the
+      // sign-in's session (`sid`) again.
+      const withIdToken = !this.refreshOmitsIdToken && record.scope.split(/\s+/).includes('openid');
+      const idToken = withIdToken
+        ? await this.idToken(
+            record.fixture ?? { sub: record.sub, email: 'refresh@fake.hub', workspaceId: '', role: 'member' },
+            record.clientId
+          )
+        : undefined;
       sendJson(res, 200, {
         access_token: accessToken,
+        ...(idToken ? { id_token: idToken } : {}),
         refresh_token: rotated,
         token_type: 'Bearer',
         expires_in: this.accessTokenTtlSeconds,
@@ -1599,9 +1618,16 @@ export class FakeHub {
     });
   }
 
-  private mintRefreshToken(sub: string, clientId: string, scope: string): string {
+  private mintRefreshToken(sub: string, clientId: string, scope: string, fixture?: HubUserFixture): string {
     const token = `rt_${randomUUID()}`;
-    this.refreshTokens.set(token, { sub, clientId, family: `${sub}:${clientId}`, rotatedOut: false, scope });
+    this.refreshTokens.set(token, {
+      sub,
+      clientId,
+      family: `${sub}:${clientId}`,
+      rotatedOut: false,
+      scope,
+      fixture
+    });
     return token;
   }
 
@@ -1657,7 +1683,7 @@ export class FakeHub {
       .setSubject(o.idTokenSub ?? fixture.sub)
       .setIssuer(o.iss ?? this.issuer)
       .setIssuedAt(now)
-      .setExpirationTime(now + (o.expiresInSeconds ?? 3600))
+      .setExpirationTime(now + (this.idTokenTtlSeconds ?? o.expiresInSeconds ?? 3600))
       .sign(key.privateKey);
   }
 }
