@@ -229,7 +229,7 @@ export interface RefusalReason {
 }
 
 type RefreshOutcome =
-  | { kind: 'ok'; accessToken: string; expiresAt: Date; refreshToken: string | null }
+  | { kind: 'ok'; accessToken: string; expiresAt: Date; refreshToken: string | null; idToken: string | null }
   | ({ kind: 'invalid_grant' } & RefusalReason)
   | ({ kind: 'invalid_client' } & RefusalReason)
   | { kind: 'transient' };
@@ -257,6 +257,10 @@ export class HubGrantService {
   private readonly inFlight = new Map<string, Promise<GrantAccess>>();
   /** userId → when this replica last read a token for them (the sweep's population). */
   private readonly lastSeen = new Map<string, number>();
+  /** The users a `renewIdentityToken` call is waiting on (PRDCT-6831); nobody else's identity token is kept. */
+  private readonly idTokenWanted = new Set<string>();
+  /** userId → the identity token of the renewal made for a waiting `renewIdentityToken` call. */
+  private readonly renewedIdTokens = new Map<string, string>();
   private readonly tokenUrl: string;
   private readonly introspectUrl: string;
   private readonly fetchImpl: typeof fetch;
@@ -389,6 +393,40 @@ export class HubGrantService {
     const existing = this.inFlight.get(userId);
     if (existing) await existing.catch(() => {});
     return this.acquire(userId, 'force');
+  }
+
+  /**
+   * The identity token the hub returns with one forced renewal, for the sign-out hint (PRDCT-6831). The hub
+   * acts on an end-session request only while its `id_token_hint` is recent, and the token a browser sign-in
+   * stored is hours old long before the tool's session ends; a renewal of the person's own grant answers a
+   * fresh one carrying the same hub session (`sid`).
+   *
+   * It forces ONE renewal through `refresh()` (the single-flight, the advisory lock, the re-read after the
+   * lock, the presentation record and the dead mark all apply unchanged) and answers the `id_token` of THAT
+   * renewal's answer. Null when the renewal did not end `ok`, when its answer carried no identity token, or
+   * when the renewal was adopted from a sibling's stored token instead of being made here (no answer of our
+   * own to read).
+   *
+   * The renewed identity token is NEVER written to the database: the row's `id_token` stays the one the
+   * browser sign-in stored, because `hub-account-row.ts` ranks rows on its issue date and a tool's diagnostic
+   * reads it as the date of the last browser sign-in. It is handed to the caller and forgotten.
+   */
+  async renewIdentityToken(userId: string): Promise<string | null> {
+    this.idTokenWanted.add(userId);
+    try {
+      // A renewal already in flight was not made for this call: let it finish, and drop anything it left,
+      // so the token read below is the answer of the renewal `refresh()` makes now.
+      const existing = this.inFlight.get(userId);
+      if (existing) await existing.catch(() => {});
+      this.renewedIdTokens.delete(userId);
+      const out = await this.refresh(userId);
+      const idToken = this.renewedIdTokens.get(userId) ?? null;
+      this.renewedIdTokens.delete(userId);
+      return out.kind === 'ok' ? idToken : null;
+    } finally {
+      this.idTokenWanted.delete(userId);
+      this.renewedIdTokens.delete(userId);
+    }
   }
 
   private markSeen(userId: string): void {
@@ -570,6 +608,10 @@ export class HubGrantService {
           await this.writeRotation(row, outcome);
           await this.clearPresentation(row.id);
           this.cache.set(userId, { token: outcome.accessToken, expiresAtMs: outcome.expiresAt.getTime() });
+          // Handed to a waiting `renewIdentityToken` only, never written (PRDCT-6831).
+          if (outcome.idToken && this.idTokenWanted.has(userId)) {
+            this.renewedIdTokens.set(userId, outcome.idToken);
+          }
           this.refreshes.inc({ outcome: 'ok' });
           return { kind: 'ok', accessToken: outcome.accessToken };
         }
@@ -802,7 +844,12 @@ export class HubGrantService {
       // fall through — classified below by status
     }
     if (res.ok) {
-      const p = (payload ?? {}) as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown };
+      const p = (payload ?? {}) as {
+        access_token?: unknown;
+        refresh_token?: unknown;
+        expires_in?: unknown;
+        id_token?: unknown;
+      };
       if (typeof p.access_token !== 'string' || !p.access_token) {
         this.opts.logger.warn('hub grant: token endpoint 200 without an access_token — malformed');
         return { kind: 'transient' };
@@ -815,7 +862,8 @@ export class HubGrantService {
         kind: 'ok',
         accessToken: p.access_token,
         expiresAt: new Date(this.now() + expiresInS * 1000),
-        refreshToken: typeof p.refresh_token === 'string' && p.refresh_token ? p.refresh_token : null
+        refreshToken: typeof p.refresh_token === 'string' && p.refresh_token ? p.refresh_token : null,
+        idToken: typeof p.id_token === 'string' && p.id_token ? p.id_token : null
       };
     }
     // RFC 6749 errors ride 400/401; anything else (5xx…) is transient.

@@ -1,4 +1,4 @@
-import { decodeJwt } from 'jose';
+import { decodeJwt, type JWTPayload } from 'jose';
 import { symmetricDecrypt } from 'better-auth/crypto';
 import type { Db } from '@antasphere/chassis-db';
 import type { Logger } from '../logger.js';
@@ -30,9 +30,18 @@ import { isLikelyEncrypted } from './hub-grant.js';
  *    before the hub client's enableEndSession flip) carry none, so a
  *    sid-less token degrades HERE to null instead of bouncing the user
  *    through a hub error;
- *  - verification there is signature-only (jose compactVerify against the
- *    hub JWKS) — an EXPIRED id_token is still a usable hint, so no expiry
- *    check happens here either;
+ *  - an OLD hint is not acted on (PRDCT-6831): the hub accepts an
+ *    id_token_hint only for a bounded time after the token's own expiry;
+ *    past it, it does not end its session and keeps the person on its own
+ *    confirmation page, which has no way back to the tool. An id_token
+ *    lives hours while a tool session lives 30 days, and the stored one is
+ *    the token of the last BROWSER sign-in (a grant refresh never rewrites
+ *    it), so most sign-outs would meet this. The rule: an expired stored
+ *    id_token is NEVER presented. It is renewed (one forced renewal of the
+ *    person's own grant answers a fresh one with the same `sid`,
+ *    `HubGrantService.renewIdentityToken`), or there is no hub leg: the
+ *    person lands on the tool's own signed-out page with the hub session
+ *    untouched;
  *  - `post_logout_redirect_uri` must EXACT-match the client's registered
  *    postLogoutRedirectUris — the cross-repo contract pins
  *    `<PUBLIC_BASE_URL>/login?signed_out=1`, seeded in the hub registry.
@@ -60,38 +69,59 @@ export interface HubLogoutOptions {
   discoveryTimeoutMs?: number;
   /** Test seam. */
   fetchImpl?: typeof fetch;
+  /**
+   * A fresh identity token for the person, used when the stored one has expired
+   * (`HubGrantService.renewIdentityToken`, PRDCT-6831). Absent: an expired stored token means no hub leg.
+   */
+  renewIdentityToken?: (userId: string) => Promise<string | null>;
+  /** Test seam (default `Date.now`). */
+  now?: () => number;
 }
 
 export class HubLogoutService {
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly now: () => number;
   /** Discovery-cached end-session endpoint; failures are retried per call. */
   private endpointCache: string | null = null;
 
   constructor(private readonly opts: HubLogoutOptions) {
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.timeoutMs = opts.discoveryTimeoutMs ?? 3_000;
+    this.now = opts.now ?? Date.now;
   }
 
   /**
    * The hub end-session URL for this user's CURRENT hub session, or null
    * when no usable hub leg exists (no `antasphere` account row, no stored
-   * id_token, a sid-less pre-flip id_token, or an unreachable/endpoint-less
-   * discovery document). The caller revokes the local session and clears
+   * id_token, an expired stored id_token with no renewed one, a sid-less
+   * pre-flip id_token, or an unreachable/endpoint-less discovery document). The caller revokes the local session and clears
    * the hint EITHER WAY — null only means the browser skips the hub bounce.
    */
   async endSessionUrl(userId: string): Promise<string | null> {
     try {
-      const idToken = await this.readIdToken(userId);
-      if (!idToken) return null;
-      // decode (NOT verify) — we only need the sid presence check; the hub
+      const stored = await this.readIdToken(userId);
+      if (!stored) return null;
+      // decode (NOT verify) — we only need the exp and sid claims; the hub
       // verifies the hint's signature itself on presentation.
-      let sid: unknown;
+      let claims: JWTPayload;
       try {
-        sid = decodeJwt(idToken).sid;
+        claims = decodeJwt(stored);
       } catch {
         return null; // not a JWT — nothing presentable
       }
+      let idToken = stored;
+      if (this.isExpired(claims)) {
+        // Never presented (header comment): renewed, or no hub leg.
+        const renewed = await this.renewedIdToken(userId);
+        if (!renewed) {
+          this.opts.logger.info({ userId }, 'stored id_token expired and no renewed one: local signout only');
+          return null;
+        }
+        idToken = renewed.token;
+        claims = renewed.claims;
+      }
+      const sid = claims.sid;
       if (typeof sid !== 'string' || !sid) {
         // Pre-flip id_token (rollout caveat): the hub would hard-fail the
         // hint, so degrade to a local-only signout until the next login
@@ -109,6 +139,31 @@ export class HubLogoutService {
       this.opts.logger.warn({ err, userId }, 'hub logout: end-session URL build failed — local signout only');
       return null;
     }
+  }
+
+  /** A token whose `exp` claim is a number at or before now; a token with no `exp` is not expired. */
+  private isExpired(claims: JWTPayload): boolean {
+    return typeof claims.exp === 'number' && claims.exp * 1000 <= this.now();
+  }
+
+  /** A renewed identity token that is a JWT with its own `exp` in the future, else null (a throw included). */
+  private async renewedIdToken(userId: string): Promise<{ token: string; claims: JWTPayload } | null> {
+    if (!this.opts.renewIdentityToken) return null;
+    let token: string | null;
+    try {
+      token = await this.opts.renewIdentityToken(userId);
+    } catch {
+      return null;
+    }
+    if (!token) return null;
+    let claims: JWTPayload;
+    try {
+      claims = decodeJwt(token);
+    } catch {
+      return null;
+    }
+    if (typeof claims.exp !== 'number' || this.isExpired(claims)) return null;
+    return { token, claims };
   }
 
   /**

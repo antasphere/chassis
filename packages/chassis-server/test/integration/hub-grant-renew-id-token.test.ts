@@ -1,0 +1,146 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import { decodeJwt } from 'jose';
+import { createDatabase, createTestApp, host, startPostgres, type TestApp } from './helpers.js';
+import { FakeHub, type HubUserFixture } from '@antasphere/chassis-server/testing';
+import * as sso from './sso-helpers.js';
+import { DEFAULT_GRANT_DIALS, HubGrantService } from '@antasphere/chassis-server/identity';
+
+/**
+ * PRDCT-6831: `HubGrantService.renewIdentityToken`, the fresh identity token the sign-out presents when the one a
+ * browser sign-in stored has expired. Against the stand-in hub's rotating token endpoint, on a real Postgres:
+ *
+ *  - it forces one renewal and answers the identity token of THAT answer (same person, same hub session);
+ *  - null when the answer carries none, and null when the grant is dead (nothing presented);
+ *  - the renewal rotates the refresh token as any other, and the row's `id_token` is left byte-equal: it stays the
+ *    browser sign-in's.
+ */
+
+const OWNER = { email: 'owner@renewid.test', name: 'Op Renew', password: 'op-renew-password-123' };
+const AUTH_SECRET = 'integration-test-secret-0123456789abcdef0123456789abcdef';
+const ORG = '44444444-aaaa-4bbb-8ccc-000000000003';
+
+const person: HubUserFixture = {
+  sub: 'hub-renew-id-person',
+  email: 'person@renewid.test',
+  workspaceId: ORG,
+  role: 'member',
+  workspaceName: 'Renew Org',
+  overrides: { idTokenSid: 'hub-session-renew-1' }
+};
+
+let container: StartedPostgreSqlContainer;
+let hub: FakeHub;
+let app: TestApp;
+let connectionString: string;
+let personId: string;
+
+const json = (body: unknown) => ({
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body)
+});
+
+function makeService(): HubGrantService {
+  return new HubGrantService({
+    db: app.db.db,
+    issuerUrl: hub.issuer,
+    clientId: host.hubClientId,
+    clientSecret: 'integration-test-hub-secret-0001',
+    tokenResource: `${hub.issuer}/mcp`,
+    key: async () => AUTH_SECRET,
+    connectionString,
+    logger: app.logger,
+    dials: { ...DEFAULT_GRANT_DIALS, tokenTimeoutMs: 3_000 }
+  });
+}
+
+async function hubRow(): Promise<{ id_token: string | null; refresh_token: string | null }> {
+  const { rows } = await app.db.pool.query(
+    `SELECT id_token, refresh_token FROM account WHERE provider_id = 'antasphere' AND user_id = $1`,
+    [personId]
+  );
+  expect(rows).toHaveLength(1);
+  return rows[0];
+}
+
+beforeAll(async () => {
+  [container, hub] = await Promise.all([startPostgres(), FakeHub.start({ clientId: host.hubClientId })]);
+  connectionString = await createDatabase(container, 'hub_grant_renew_id');
+  app = await createTestApp(connectionString, {
+    EDITION: 'cloud',
+    HUB_ISSUER_URL: hub.issuer,
+    HUB_CLIENT_ID: host.hubClientId,
+    HUB_CLIENT_SECRET: 'integration-test-hub-secret-0001'
+  });
+  const res = await app.app.request(
+    '/api/v1/setup',
+    json({ setupToken: 'integration-test-setup-token', instanceName: 'Renew', owner: OWNER })
+  );
+  expect(res.status).toBe(201);
+  await sso.ssoLogin(app, hub, person);
+  const { rows } = await app.db.pool.query(`SELECT id FROM "user" WHERE email = $1`, [person.email]);
+  personId = rows[0].id as string;
+}, 240_000);
+
+afterAll(async () => {
+  await app?.stop();
+  await Promise.all([container?.stop(), hub?.stop()]);
+});
+
+describe('HubGrantService.renewIdentityToken (PRDCT-6831)', () => {
+  it("answers the renewal's identity token, rotates the refresh token, and never writes the identity token", async () => {
+    const before = await hubRow();
+    expect(before.id_token).toBeTruthy();
+    const refreshes = hub.refreshCount();
+    // A lifetime of its own, so the renewed token differs from the stored one even within the same second.
+    hub.idTokenTtlSeconds = 7_200;
+    let renewed: string | null;
+    try {
+      renewed = await makeService().renewIdentityToken(personId);
+    } finally {
+      hub.idTokenTtlSeconds = undefined;
+    }
+    expect(hub.refreshCount()).toBe(refreshes + 1);
+    expect(renewed).toBeTruthy();
+    expect(renewed).not.toBe(before.id_token);
+    const claims = decodeJwt(renewed!);
+    expect(claims.sid).toBe('hub-session-renew-1');
+    expect(claims.sub).toBe(person.sub);
+    expect(typeof claims.exp).toBe('number');
+    expect(claims.exp! * 1000).toBeGreaterThan(Date.now() + 3_600_000);
+
+    const after = await hubRow();
+    expect(after.id_token).toBe(before.id_token);
+    expect(after.refresh_token).toBeTruthy();
+    expect(after.refresh_token).not.toBe(before.refresh_token);
+  });
+
+  it('answers null when the renewal answer carries no identity token (the renewal itself still happens)', async () => {
+    const before = await hubRow();
+    const refreshes = hub.refreshCount();
+    hub.refreshOmitsIdToken = true;
+    let renewed: string | null;
+    try {
+      renewed = await makeService().renewIdentityToken(personId);
+    } finally {
+      hub.refreshOmitsIdToken = false;
+    }
+    expect(renewed).toBeNull();
+    expect(hub.refreshCount()).toBe(refreshes + 1);
+    const after = await hubRow();
+    expect(after.id_token).toBe(before.id_token);
+    expect(after.refresh_token).not.toBe(before.refresh_token);
+  });
+
+  it('answers null when the grant is dead, presenting nothing', async () => {
+    await app.db.pool.query(
+      `UPDATE account SET refresh_token = NULL WHERE provider_id = 'antasphere' AND user_id = $1`,
+      [personId]
+    );
+    const refreshes = hub.refreshCount();
+    expect(await makeService().renewIdentityToken(personId)).toBeNull();
+    expect(hub.refreshCount()).toBe(refreshes);
+    await sso.ssoLogin(app, hub, person); // heal for any later case
+  });
+});
