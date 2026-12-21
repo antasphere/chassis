@@ -12,6 +12,10 @@ import type { Logger } from '../../src/logger.js';
 
 const NOW = Date.parse('2026-12-21T12:00:00Z');
 const NOW_S = Math.floor(NOW / 1000);
+/** An exp 25 hours ago: past the hub's 24-hour grace, so the stored token is never presented. */
+const PAST_GRACE = NOW_S - 25 * 3600;
+/** An exp 1 hour ago: expired, within the grace. */
+const IN_GRACE = NOW_S - 3600;
 const ISSUER = 'https://hub.example.test';
 const END_SESSION = `${ISSUER}/api/v1/auth/oauth2/end-session`;
 const SECRET = new TextEncoder().encode('unit-test-signing-secret-not-verified');
@@ -50,9 +54,14 @@ function logger() {
   return { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 }
 
-function service(stored: string | null, renewIdentityToken?: (userId: string) => Promise<string | null>) {
+function service(
+  stored: string | null,
+  renewIdentityToken?: (userId: string) => Promise<string | null>,
+  extra: { renewTimeoutMs?: number } = {}
+) {
   const log = logger();
   const svc = new HubLogoutService({
+    ...extra,
     db: dbWith(stored),
     issuerUrl: ISSUER,
     publicBaseUrl: 'https://tool.example.test',
@@ -92,16 +101,17 @@ describe('HubLogoutService.endSessionUrl: the hint is never an expired stored to
     expect(renew).toHaveBeenCalledWith('user-1');
   });
 
-  it('treats a stored token whose exp is exactly now as expired', async () => {
+  it('treats a stored token whose exp is exactly now as expired (a renewal is asked for)', async () => {
     const stored = await token({ exp: NOW_S, sid: 'sid-1' });
-    const renew = vi.fn(async () => null);
+    const renewed = await token({ exp: NOW_S + 3600, sid: 'sid-1' });
+    const renew = vi.fn(async () => renewed);
     const { svc } = service(stored, renew);
-    expect(await svc.endSessionUrl('user-1')).toBeNull();
+    expect(hintOf(await svc.endSessionUrl('user-1'))).toBe(renewed);
     expect(renew).toHaveBeenCalledTimes(1);
   });
 
   it('answers null when the renewal gives null, and logs the local-only signout with the user id alone', async () => {
-    const stored = await token({ exp: NOW_S - 60, sid: 'sid-1' });
+    const stored = await token({ exp: PAST_GRACE, sid: 'sid-1' });
     const { svc, log } = service(stored, async () => null);
     expect(await svc.endSessionUrl('user-1')).toBeNull();
     expect(log.info).toHaveBeenCalledWith(
@@ -111,7 +121,7 @@ describe('HubLogoutService.endSessionUrl: the hint is never an expired stored to
   });
 
   it('answers null when the renewal throws', async () => {
-    const stored = await token({ exp: NOW_S - 60, sid: 'sid-1' });
+    const stored = await token({ exp: PAST_GRACE, sid: 'sid-1' });
     const { svc } = service(stored, async () => {
       throw new Error('hub down');
     });
@@ -119,28 +129,28 @@ describe('HubLogoutService.endSessionUrl: the hint is never an expired stored to
   });
 
   it('answers null when the renewal gives an expired token', async () => {
-    const stored = await token({ exp: NOW_S - 60, sid: 'sid-1' });
+    const stored = await token({ exp: PAST_GRACE, sid: 'sid-1' });
     const renewed = await token({ exp: NOW_S - 1, sid: 'sid-1' });
     const { svc } = service(stored, async () => renewed);
     expect(await svc.endSessionUrl('user-1')).toBeNull();
   });
 
   it('answers null when the renewal gives a token without exp, or one that is not a JWT', async () => {
-    const stored = await token({ exp: NOW_S - 60, sid: 'sid-1' });
+    const stored = await token({ exp: PAST_GRACE, sid: 'sid-1' });
     const noExp = await token({ sid: 'sid-1' });
     expect(await service(stored, async () => noExp).svc.endSessionUrl('user-1')).toBeNull();
     expect(await service(stored, async () => 'not-a-jwt').svc.endSessionUrl('user-1')).toBeNull();
   });
 
   it('answers null when the renewal gives a token without sid', async () => {
-    const stored = await token({ exp: NOW_S - 60, sid: 'sid-1' });
+    const stored = await token({ exp: PAST_GRACE, sid: 'sid-1' });
     const renewed = await token({ exp: NOW_S + 3600 });
     const { svc } = service(stored, async () => renewed);
     expect(await svc.endSessionUrl('user-1')).toBeNull();
   });
 
   it('answers null when the stored token expired and no renewal is wired', async () => {
-    const stored = await token({ exp: NOW_S - 60, sid: 'sid-1' });
+    const stored = await token({ exp: PAST_GRACE, sid: 'sid-1' });
     const { svc, log } = service(stored);
     expect(await svc.endSessionUrl('user-1')).toBeNull();
     expect(log.info).toHaveBeenCalledWith(
@@ -161,5 +171,77 @@ describe('HubLogoutService.endSessionUrl: the hint is never an expired stored to
     expect(await service(null).svc.endSessionUrl('user-1')).toBeNull();
     const sidless = await token({ exp: NOW_S + 600 });
     expect(await service(sidless).svc.endSessionUrl('user-1')).toBeNull();
+  });
+});
+
+describe('HubLogoutService.endSessionUrl: the grace the hub itself gives an expired hint', () => {
+  it('presents the stored token when it expired 1 hour ago and the renewal gives nothing, logging nothing', async () => {
+    const stored = await token({ exp: IN_GRACE, sid: 'sid-1' });
+    const renew = vi.fn(async () => null);
+    const { svc, log } = service(stored, renew);
+    expect(hintOf(await svc.endSessionUrl('user-1'))).toBe(stored);
+    expect(renew).toHaveBeenCalledTimes(1);
+    expect(log.info).not.toHaveBeenCalled();
+  });
+
+  it('answers null when the stored token expired 25 hours ago and the renewal gives nothing, logging it', async () => {
+    const stored = await token({ exp: PAST_GRACE, sid: 'sid-1' });
+    const { svc, log } = service(stored, async () => null);
+    expect(await svc.endSessionUrl('user-1')).toBeNull();
+    expect(log.info).toHaveBeenCalledTimes(1);
+    expect(log.info).toHaveBeenCalledWith(
+      { userId: 'user-1' },
+      'stored id_token expired and no renewed one: local signout only'
+    );
+  });
+
+  it('still prefers the renewed token within the grace', async () => {
+    const stored = await token({ exp: IN_GRACE, sid: 'sid-1' });
+    const renewed = await token({ exp: NOW_S + 3600, sid: 'sid-1' });
+    const { svc, log } = service(stored, async () => renewed);
+    expect(hintOf(await svc.endSessionUrl('user-1'))).toBe(renewed);
+    expect(log.info).not.toHaveBeenCalled();
+  });
+
+  it('presents the stored token within the grace when no renewal is wired', async () => {
+    const stored = await token({ exp: IN_GRACE, sid: 'sid-1' });
+    expect(hintOf(await service(stored).svc.endSessionUrl('user-1'))).toBe(stored);
+  });
+});
+
+describe('HubLogoutService.endSessionUrl: the wait on a renewal is bounded', () => {
+  const never = () => new Promise<string | null>(() => {});
+
+  it('a renewal that never answers gives the stored token within the grace, without hanging', async () => {
+    const stored = await token({ exp: IN_GRACE, sid: 'sid-1' });
+    const { svc } = service(stored, never, { renewTimeoutMs: 50 });
+    const t0 = Date.now();
+    expect(hintOf(await svc.endSessionUrl('user-1'))).toBe(stored);
+    expect(Date.now() - t0).toBeLessThan(1_000);
+  });
+
+  it('a renewal that never answers gives null past the grace, without hanging', async () => {
+    const stored = await token({ exp: PAST_GRACE, sid: 'sid-1' });
+    const { svc } = service(stored, never, { renewTimeoutMs: 50 });
+    const t0 = Date.now();
+    expect(await svc.endSessionUrl('user-1')).toBeNull();
+    expect(Date.now() - t0).toBeLessThan(1_000);
+  });
+
+  it('a renewal that rejects after the timer won is never an unhandled rejection', async () => {
+    const stored = await token({ exp: PAST_GRACE, sid: 'sid-1' });
+    const late = () =>
+      new Promise<string | null>((_, reject) => setTimeout(() => reject(new Error('late')), 80));
+    const { svc } = service(stored, late, { renewTimeoutMs: 20 });
+    expect(await svc.endSessionUrl('user-1')).toBeNull();
+    await new Promise((r) => setTimeout(r, 120)); // vitest fails the run on an unhandled rejection
+  });
+
+  it('a renewal that answers in time is used', async () => {
+    const stored = await token({ exp: PAST_GRACE, sid: 'sid-1' });
+    const renewed = await token({ exp: NOW_S + 3600, sid: 'sid-1' });
+    const slowButInTime = () => new Promise<string | null>((r) => setTimeout(() => r(renewed), 20));
+    const { svc } = service(stored, slowButInTime, { renewTimeoutMs: 500 });
+    expect(hintOf(await svc.endSessionUrl('user-1'))).toBe(renewed);
   });
 });

@@ -36,12 +36,15 @@ import { isLikelyEncrypted } from './hub-grant.js';
  *    confirmation page, which has no way back to the tool. An id_token
  *    lives hours while a tool session lives 30 days, and the stored one is
  *    the token of the last BROWSER sign-in (a grant refresh never rewrites
- *    it), so most sign-outs would meet this. The rule: an expired stored
- *    id_token is NEVER presented. It is renewed (one forced renewal of the
+ *    it), so most sign-outs would meet this. The rule, for an expired
+ *    stored id_token: a RENEWED one first (one forced renewal of the
  *    person's own grant answers a fresh one with the same `sid`,
- *    `HubGrantService.renewIdentityToken`), or there is no hub leg: the
- *    person lands on the tool's own signed-out page with the hub session
- *    untouched;
+ *    `HubGrantService.renewIdentityToken`, its wait bounded by
+ *    `renewTimeoutMs` so a slow hub never hangs a sign-out); else the
+ *    stored one while it expired less than `hintGraceMs` ago (the hub's
+ *    own bound, 24 hours); else no hub leg: the person lands on the tool's
+ *    own signed-out page with the hub session untouched. Past the grace,
+ *    an expired stored id_token is never presented;
  *  - `post_logout_redirect_uri` must EXACT-match the client's registered
  *    postLogoutRedirectUris — the cross-repo contract pins
  *    `<PUBLIC_BASE_URL>/login?signed_out=1`, seeded in the hub registry.
@@ -74,6 +77,17 @@ export interface HubLogoutOptions {
    * (`HubGrantService.renewIdentityToken`, PRDCT-6831). Absent: an expired stored token means no hub leg.
    */
   renewIdentityToken?: (userId: string) => Promise<string | null>;
+  /**
+   * The time past its expiry for which the hub still acts on a hint (default 24 hours): an expired stored
+   * id_token with no renewed one is presented while within it. A hub with a shorter one shows its own
+   * confirmation page for such a token, which is what every sign-out did before PRDCT-6831.
+   */
+  hintGraceMs?: number;
+  /**
+   * How long a sign-out waits on `renewIdentityToken` (default 4 000 ms): past it, there is no renewed token
+   * and the renewal finishes on its own. A slow hub never hangs a sign-out.
+   */
+  renewTimeoutMs?: number;
   /** Test seam (default `Date.now`). */
   now?: () => number;
 }
@@ -82,6 +96,8 @@ export class HubLogoutService {
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly now: () => number;
+  private readonly hintGraceMs: number;
+  private readonly renewTimeoutMs: number;
   /** Discovery-cached end-session endpoint; failures are retried per call. */
   private endpointCache: string | null = null;
 
@@ -89,12 +105,14 @@ export class HubLogoutService {
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.timeoutMs = opts.discoveryTimeoutMs ?? 3_000;
     this.now = opts.now ?? Date.now;
+    this.hintGraceMs = opts.hintGraceMs ?? 24 * 60 * 60 * 1000;
+    this.renewTimeoutMs = opts.renewTimeoutMs ?? 4_000;
   }
 
   /**
    * The hub end-session URL for this user's CURRENT hub session, or null
    * when no usable hub leg exists (no `antasphere` account row, no stored
-   * id_token, an expired stored id_token with no renewed one, a sid-less
+   * id_token, a stored id_token expired past the grace with no renewed one, a sid-less
    * pre-flip id_token, or an unreachable/endpoint-less discovery
    * document). The caller revokes the local session and clears the hint
    * EITHER WAY — null only means the browser skips the hub bounce.
@@ -113,14 +131,15 @@ export class HubLogoutService {
       }
       let idToken = stored;
       if (this.isExpired(claims)) {
-        // Never presented (header comment): renewed, or no hub leg.
+        // The header comment's rule: renewed first; else the stored one within the grace; else no hub leg.
         const renewed = await this.renewedIdToken(userId);
-        if (!renewed) {
+        if (renewed) {
+          idToken = renewed.token;
+          claims = renewed.claims;
+        } else if ((claims.exp as number) * 1000 + this.hintGraceMs <= this.now()) {
           this.opts.logger.info({ userId }, 'stored id_token expired and no renewed one: local signout only');
           return null;
         }
-        idToken = renewed.token;
-        claims = renewed.claims;
       }
       const sid = claims.sid;
       if (typeof sid !== 'string' || !sid) {
@@ -147,14 +166,26 @@ export class HubLogoutService {
     return typeof claims.exp === 'number' && claims.exp * 1000 <= this.now();
   }
 
-  /** A renewed identity token that is a JWT with its own `exp` in the future, else null (a throw included). */
+  /**
+   * A renewed identity token that is a JWT with its own `exp` in the future, else null (a throw included, and a
+   * renewal that has not answered within `renewTimeoutMs`, which is left to finish on its own).
+   */
   private async renewedIdToken(userId: string): Promise<{ token: string; claims: JWTPayload } | null> {
     if (!this.opts.renewIdentityToken) return null;
     let token: string | null;
+    let timer: NodeJS.Timeout | undefined;
     try {
-      token = await this.opts.renewIdentityToken(userId);
+      const renewal = this.opts.renewIdentityToken(userId);
+      renewal.catch(() => {}); // a late rejection, after the timer won, is never unhandled
+      const timeout = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), this.renewTimeoutMs);
+        timer.unref();
+      });
+      token = await Promise.race([renewal, timeout]);
     } catch {
       return null;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
     if (!token) return null;
     let claims: JWTPayload;

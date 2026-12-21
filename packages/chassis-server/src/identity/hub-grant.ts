@@ -261,6 +261,8 @@ export class HubGrantService {
   private readonly idTokenWanted = new Set<string>();
   /** userId → the identity token of the renewal made for a waiting `renewIdentityToken` call. */
   private readonly renewedIdTokens = new Map<string, string>();
+  /** userId → the `renewIdentityToken` call running for them: two sign-outs at once share one renewal. */
+  private readonly idTokenFlights = new Map<string, Promise<string | null>>();
   private readonly tokenUrl: string;
   private readonly introspectUrl: string;
   private readonly fetchImpl: typeof fetch;
@@ -410,8 +412,22 @@ export class HubGrantService {
    * The renewed identity token is NEVER written to the database: the row's `id_token` stays the one the
    * browser sign-in stored, because `hub-account-row.ts` ranks rows on its issue date and a tool's diagnostic
    * reads it as the date of the last browser sign-in. It is handed to the caller and forgotten.
+   *
+   * Single-flight per person: a call that finds one running for the same person answers THAT call's token, so
+   * two sign-outs at the same moment share one renewal instead of clearing each other's.
    */
-  async renewIdentityToken(userId: string): Promise<string | null> {
+  renewIdentityToken(userId: string): Promise<string | null> {
+    const running = this.idTokenFlights.get(userId);
+    if (running) return running;
+    const flight: Promise<string | null> = this.doRenewIdentityToken(userId).finally(() => {
+      if (this.idTokenFlights.get(userId) === flight) this.idTokenFlights.delete(userId);
+    });
+    this.idTokenFlights.set(userId, flight);
+    return flight;
+  }
+
+  /** The one renewal a `renewIdentityToken` flight runs, and the identity token of its answer. */
+  private async doRenewIdentityToken(userId: string): Promise<string | null> {
     this.idTokenWanted.add(userId);
     try {
       // A renewal already in flight was not made for this call: let it finish, and drop anything it left,

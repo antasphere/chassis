@@ -13,7 +13,11 @@ import { DEFAULT_GRANT_DIALS, HubGrantService } from '@antasphere/chassis-server
  *  - it forces one renewal and answers the identity token of THAT answer (same person, same hub session);
  *  - null when the answer carries none, and null when the grant is dead (nothing presented);
  *  - the renewal rotates the refresh token as any other, and the row's `id_token` is left byte-equal: it stays the
- *    browser sign-in's.
+ *    browser sign-in's;
+ *  - two calls at once for one person share ONE renewal and answer the same token;
+ *  - no identity token is kept in memory, neither after an ordinary renewal nor after a completed call;
+ *  - a grant without `openid` gets no identity token from the hub, so the call answers null (the grant still
+ *    rotates).
  */
 
 const OWNER = { email: 'owner@renewid.test', name: 'Op Renew', password: 'op-renew-password-123' };
@@ -28,6 +32,15 @@ const person: HubUserFixture = {
   workspaceName: 'Renew Org',
   overrides: { idTokenSid: 'hub-session-renew-1' }
 };
+/** A person whose grant carries no `openid`: the hub's refresh answers no identity token for it. */
+const noOpenid: HubUserFixture = {
+  sub: 'hub-renew-id-no-openid',
+  email: 'no-openid@renewid.test',
+  workspaceId: ORG,
+  role: 'member',
+  workspaceName: 'Renew Org',
+  overrides: { idTokenSid: 'hub-session-no-openid', scope: 'profile email offline_access account:read' }
+};
 
 let container: StartedPostgreSqlContainer;
 let hub: FakeHub;
@@ -41,8 +54,9 @@ const json = (body: unknown) => ({
   body: JSON.stringify(body)
 });
 
-function makeService(): HubGrantService {
+function makeService(fetchImpl?: typeof fetch): HubGrantService {
   return new HubGrantService({
+    ...(fetchImpl ? { fetchImpl } : {}),
     db: app.db.db,
     issuerUrl: hub.issuer,
     clientId: host.hubClientId,
@@ -55,10 +69,31 @@ function makeService(): HubGrantService {
   });
 }
 
-async function hubRow(): Promise<{ id_token: string | null; refresh_token: string | null }> {
+async function userIdOf(email: string): Promise<string> {
+  const { rows } = await app.db.pool.query(`SELECT id FROM "user" WHERE email = $1`, [email]);
+  return rows[0].id as string;
+}
+
+/** Expire the stored access token so the next demand takes the refresh path. */
+async function staleStoredAccess(userId: string): Promise<void> {
+  await app.db.pool.query(
+    `UPDATE account SET access_token_expires_at = now() WHERE provider_id = 'antasphere' AND user_id = $1`,
+    [userId]
+  );
+}
+
+/** The identity tokens the service holds and the people it holds them for (private, read for the pin only). */
+function heldInMemory(service: HubGrantService): { tokens: number; waiting: number } {
+  return {
+    tokens: (Reflect.get(service, 'renewedIdTokens') as Map<string, string>).size,
+    waiting: (Reflect.get(service, 'idTokenWanted') as Set<string>).size
+  };
+}
+
+async function hubRow(userId = personId): Promise<{ id_token: string | null; refresh_token: string | null }> {
   const { rows } = await app.db.pool.query(
     `SELECT id_token, refresh_token FROM account WHERE provider_id = 'antasphere' AND user_id = $1`,
-    [personId]
+    [userId]
   );
   expect(rows).toHaveLength(1);
   return rows[0];
@@ -79,8 +114,7 @@ beforeAll(async () => {
   );
   expect(res.status).toBe(201);
   await sso.ssoLogin(app, hub, person);
-  const { rows } = await app.db.pool.query(`SELECT id FROM "user" WHERE email = $1`, [person.email]);
-  personId = rows[0].id as string;
+  personId = await userIdOf(person.email);
 }, 240_000);
 
 afterAll(async () => {
@@ -142,5 +176,53 @@ describe('HubGrantService.renewIdentityToken (PRDCT-6831)', () => {
     expect(await makeService().renewIdentityToken(personId)).toBeNull();
     expect(hub.refreshCount()).toBe(refreshes);
     await sso.ssoLogin(app, hub, person); // heal for any later case
+  });
+
+  it('two calls at once for one person share one renewal and answer the same token', async () => {
+    const service = makeService();
+    const refreshes = hub.refreshCount();
+    hub.tokenDelayMs = 200; // hold the renewal so the second call arrives while the first runs
+    let both: Array<string | null>;
+    try {
+      both = await Promise.all([service.renewIdentityToken(personId), service.renewIdentityToken(personId)]);
+    } finally {
+      hub.tokenDelayMs = 0;
+    }
+    expect(both[0]).toBeTruthy();
+    expect(both[1]).toBe(both[0]);
+    expect(decodeJwt(both[0]!).sid).toBe('hub-session-renew-1');
+    expect(hub.refreshCount()).toBe(refreshes + 1);
+  });
+
+  it('keeps no identity token in memory: after an ordinary renewal, and after a completed call', async () => {
+    const service = makeService();
+    await staleStoredAccess(personId);
+    const refreshes = hub.refreshCount();
+    expect((await service.accessToken(personId)).kind).toBe('ok');
+    expect(hub.refreshCount()).toBe(refreshes + 1); // a real renewal, whose answer carried an identity token
+    expect(heldInMemory(service)).toEqual({ tokens: 0, waiting: 0 });
+
+    expect(await service.renewIdentityToken(personId)).toBeTruthy();
+    expect(heldInMemory(service)).toEqual({ tokens: 0, waiting: 0 });
+  });
+
+  it('a grant without openid: the hub answers no identity token, the call answers null, the grant rotates', async () => {
+    await sso.ssoLogin(app, hub, noOpenid);
+    const userId = await userIdOf(noOpenid.email);
+    const before = await hubRow(userId);
+    const answers: Array<{ hasIdToken: boolean }> = [];
+    const recording: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      if (String(input).endsWith('/oauth2/token')) {
+        const body = (await res.clone().json()) as { id_token?: unknown; access_token?: unknown };
+        if (body.access_token) answers.push({ hasIdToken: body.id_token !== undefined });
+      }
+      return res;
+    };
+    expect(await makeService(recording).renewIdentityToken(userId)).toBeNull();
+    expect(answers).toEqual([{ hasIdToken: false }]);
+    const after = await hubRow(userId);
+    expect(after.refresh_token).toBeTruthy();
+    expect(after.refresh_token).not.toBe(before.refresh_token);
   });
 });

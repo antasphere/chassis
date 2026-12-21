@@ -4,6 +4,7 @@ import { decodeJwt } from 'jose';
 import { createDatabase, createTestApp, readJson, startPostgres, type TestApp, host } from './helpers.js';
 import { FakeHub, type HubUserFixture } from '@antasphere/chassis-server/testing';
 import * as sso from './sso-helpers.js';
+import { DEFAULT_GRANT_DIALS, HubGrantService } from '@antasphere/chassis-server/identity';
 
 /**
  * PRDCT-6831: a sign-out from a tool always comes back to the tool. The hub does not act on an end-session request
@@ -13,7 +14,10 @@ import * as sso from './sso-helpers.js';
  *  - a stored identity token that has not expired is the hint, with no renewal at the hub;
  *  - an expired one is never presented: one renewal of the person's grant answers a fresh token for the same hub
  *    session, which becomes the hint; the row keeps the browser sign-in's token; the tool's session is revoked;
- *  - with the grant dead there is no hub leg (url null), and the tool's session is revoked all the same.
+ *  - the same after the grant was already renewed once (the normal case on a live tool): the renewal still names
+ *    the sign-in's hub session;
+ *  - with the grant dead, the stored token is presented while within the hub's own 24-hour grace (no renewal at
+ *    the hub), and the tool's session is revoked all the same.
  */
 
 const OWNER = { email: 'owner@expiredhint.test', name: 'Op Hint', password: 'op-hint-password-123' };
@@ -22,6 +26,24 @@ const ORG = '22222222-aaaa-4bbb-8ccc-000000000009';
 let container: StartedPostgreSqlContainer;
 let hub: FakeHub;
 let app: TestApp;
+let connectionString: string;
+
+const AUTH_SECRET = 'integration-test-secret-0123456789abcdef0123456789abcdef';
+
+/** A grant service of its own on the app's database: a sibling replica making an ordinary renewal. */
+function makeService(): HubGrantService {
+  return new HubGrantService({
+    db: app.db.db,
+    issuerUrl: hub.issuer,
+    clientId: host.hubClientId,
+    clientSecret: 'integration-test-hub-secret-0001',
+    tokenResource: `${hub.issuer}/mcp`,
+    key: async () => AUTH_SECRET,
+    connectionString,
+    logger: app.logger,
+    dials: { ...DEFAULT_GRANT_DIALS, tokenTimeoutMs: 3_000 }
+  });
+}
 
 const json = (body: unknown) => ({
   method: 'POST',
@@ -66,7 +88,8 @@ async function signInWithExpiredIdToken(person: HubUserFixture): Promise<string>
 
 beforeAll(async () => {
   [container, hub] = await Promise.all([startPostgres(), FakeHub.start({ clientId: host.hubClientId })]);
-  app = await createTestApp(await createDatabase(container, 'sso_logout_expired_hint'), {
+  connectionString = await createDatabase(container, 'sso_logout_expired_hint');
+  app = await createTestApp(connectionString, {
     EDITION: 'cloud',
     HUB_ISSUER_URL: hub.issuer,
     HUB_CLIENT_ID: host.hubClientId,
@@ -125,7 +148,35 @@ describe('POST /sso/logout: an expired stored identity token is never the hint (
     expect((await app.app.request('/api/v1/me', { headers: { cookie } })).status).toBe(401);
   });
 
-  it('answers no hub leg when the stored identity token expired and the grant is dead, and still revokes', async () => {
+  it('after one ordinary renewal of the grant, the hint is still a renewed token for the sign-in session', async () => {
+    const person = fixture('renewed-once');
+    const cookie = await signInWithExpiredIdToken(person);
+    const stored = await storedIdToken(person.email);
+    // One ordinary renewal first, as a live tool makes them: the stored access token expired, one demand.
+    await app.db.pool.query(
+      `UPDATE account SET access_token_expires_at = now() - interval '1 minute'
+       WHERE provider_id = 'antasphere' AND user_id = (SELECT id FROM "user" WHERE email = $1)`,
+      [person.email]
+    );
+    const { rows } = await app.db.pool.query(`SELECT id FROM "user" WHERE email = $1`, [person.email]);
+    const beforeOrdinary = hub.refreshCount();
+    expect((await makeService().accessToken(rows[0].id as string)).kind).toBe('ok');
+    expect(hub.refreshCount()).toBe(beforeOrdinary + 1);
+    const refreshes = hub.refreshCount();
+
+    const res = await app.app.request('/api/v1/sso/logout', { method: 'POST', headers: { cookie } });
+    expect(res.status).toBe(200);
+    const hint = new URL((await readJson(res)).url).searchParams.get('id_token_hint')!;
+    expect(hint).not.toBe(stored);
+    const claims = decodeJwt(hint);
+    expect(claims.exp! * 1000).toBeGreaterThan(Date.now());
+    expect(claims.sid).toBe('hub-session-renewed-once');
+    expect(hub.refreshCount()).toBe(refreshes + 1);
+    expect(await storedIdToken(person.email)).toBe(stored);
+    expect((await app.app.request('/api/v1/me', { headers: { cookie } })).status).toBe(401);
+  });
+
+  it('with the grant dead, presents the stored token within the grace, renews nothing, and still revokes', async () => {
     const person = fixture('dead');
     const cookie = await signInWithExpiredIdToken(person);
     await app.db.pool.query(
@@ -133,11 +184,13 @@ describe('POST /sso/logout: an expired stored identity token is never the hint (
        WHERE provider_id = 'antasphere' AND user_id = (SELECT id FROM "user" WHERE email = $1)`,
       [person.email]
     );
+    const stored = await storedIdToken(person.email);
     const refreshes = hub.refreshCount();
 
     const res = await app.app.request('/api/v1/sso/logout', { method: 'POST', headers: { cookie } });
     expect(res.status).toBe(200);
-    expect((await readJson(res)).url).toBeNull();
+    // Expired seconds ago, well within the hub's own 24-hour grace: the stored token is the hint.
+    expect(new URL((await readJson(res)).url).searchParams.get('id_token_hint')).toBe(stored);
     expect(hub.refreshCount()).toBe(refreshes);
     expect((await app.app.request('/api/v1/me', { headers: { cookie } })).status).toBe(401);
   });
