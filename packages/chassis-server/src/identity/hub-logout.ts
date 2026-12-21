@@ -1,10 +1,9 @@
-import { and, eq } from 'drizzle-orm';
 import { decodeJwt } from 'jose';
 import { symmetricDecrypt } from 'better-auth/crypto';
-import { account, type Db } from '@antasphere/chassis-db';
+import type { Db } from '@antasphere/chassis-db';
 import type { Logger } from '../logger.js';
+import { readHubAccountRow } from './hub-account-row.js';
 import { isLikelyEncrypted } from './hub-grant.js';
-import { HUB_SSO_PROVIDER_ID } from './hub-sso.js';
 
 /**
  * RP-initiated logout against the hub (SL-2, internal/federation.md): "one
@@ -112,13 +111,12 @@ export class HubLogoutService {
     }
   }
 
-  /** The user's stored hub id_token, plaintext/encrypted-tolerant. */
+  /**
+   * The user's stored hub id_token, plaintext/encrypted-tolerant: the one of the row that carries their hub
+   * sign-in (`hub-account-row.ts`), so with two rows the hint names the latest browser sign-in's session.
+   */
   private async readIdToken(userId: string): Promise<string | null> {
-    const [row] = await this.opts.db
-      .select({ idToken: account.idToken })
-      .from(account)
-      .where(and(eq(account.userId, userId), eq(account.providerId, HUB_SSO_PROVIDER_ID)))
-      .limit(1);
+    const row = await readHubAccountRow(this.opts.db, userId);
     const stored = row?.idToken;
     if (!stored) return null;
     // A JWT (dots, base64url) never matches isLikelyEncrypted, so today's

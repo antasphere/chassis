@@ -4,6 +4,7 @@ import { and, eq } from 'drizzle-orm';
 import { symmetricDecrypt, symmetricEncrypt } from 'better-auth/crypto';
 import { account, hubGrantPresentations, type Db } from '@antasphere/chassis-db';
 import type { Logger } from '../logger.js';
+import { readHubAccountRow } from './hub-account-row.js';
 import { HUB_SSO_PROVIDER_ID } from './hub-sso.js';
 
 /**
@@ -713,18 +714,13 @@ export class HubGrantService {
     return 'transient';
   }
 
+  /**
+   * The row the person's grant lives on: the pick of `hub-account-row.ts`, never « one row, no order »
+   * (PRDCT-6831). With two rows for one person, that read kept presenting the older sign-in after a completed
+   * browser sign-in.
+   */
   private async readRow(userId: string): Promise<GrantRow | null> {
-    const [row] = await this.opts.db
-      .select({
-        id: account.id,
-        accessToken: account.accessToken,
-        refreshToken: account.refreshToken,
-        accessTokenExpiresAt: account.accessTokenExpiresAt
-      })
-      .from(account)
-      .where(and(eq(account.userId, userId), eq(account.providerId, HUB_SSO_PROVIDER_ID)))
-      .limit(1);
-    return row ?? null;
+    return readHubAccountRow(this.opts.db, userId);
   }
 
   /** Decrypt-and-cache the row's access token when it is still fresh. */
