@@ -3,8 +3,9 @@ import { hubSignedInAt, pickHubAccountRow } from '@antasphere/chassis-server/ide
 
 /**
  * PRDCT-6831: which `account` row of the hub's provider carries a person's hub sign-in when they hold more than one
- * (`identity/hub-account-row.ts`). The rule, pinned branch by branch: the latest browser sign-in first (the issue
- * date of the stored identity token), then the last write, then the id; and never the order the rows came in.
+ * (`identity/hub-account-row.ts`). The rule, pinned branch by branch and in every order the rows can come in: a row
+ * that can be renewed before one that cannot; then the sign-in established last (a browser sign-in's date, or the
+ * command-line connect that rewrote every row); then the last write; then the id.
  */
 
 /** An unsigned token whose payload is `claims`: the pick decodes, never verifies. */
@@ -12,11 +13,27 @@ const idTokenWith = (claims: Record<string, unknown>): string =>
   `${Buffer.from('{"alg":"none"}').toString('base64url')}.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.sig`;
 
 const AT = (iso: string): Date => new Date(iso);
+/** A row as a browser sign-in or a rotation leaves it: both tokens held. */
 const row = (id: string, iat: number | null, updatedAt: string) => ({
   id,
   idToken: iat === null ? null : idTokenWith({ sub: 'hub-user', iat }),
-  updatedAt: AT(updatedAt)
+  updatedAt: AT(updatedAt),
+  holdsRefreshToken: true,
+  holdsAccessToken: true
 });
+/** A row as the command-line connect leaves it: its refresh token, no access token, the identity token untouched. */
+const connectRow = (id: string, iat: number | null, updatedAt: string) => ({
+  ...row(id, iat, updatedAt),
+  holdsAccessToken: false
+});
+/** A row the dead mark emptied. */
+const deadRow = (id: string, iat: number | null, updatedAt: string) => ({
+  ...row(id, iat, updatedAt),
+  holdsRefreshToken: false,
+  holdsAccessToken: false
+});
+/** Seconds since the epoch of an ISO date: what an identity token's `iat` holds. */
+const iatOf = (iso: string): number => Math.floor(Date.parse(iso) / 1000);
 
 /** Every order the rows can come in. */
 function orders<T>(items: T[]): T[][] {
@@ -86,5 +103,69 @@ describe('pickHubAccountRow', () => {
     const older = row('b', 1_765_000_000, '2026-12-21T00:00:00Z');
     const latest = row('c', 1_766_000_000, '2026-12-20T00:00:00Z');
     for (const rows of orders([noDate, older, latest])) expect(pickHubAccountRow(rows)).toBe(latest);
+  });
+});
+
+describe('pickHubAccountRow: a row that cannot be renewed', () => {
+  it('never hides a row that can, even with the latest sign-in date and the last write', () => {
+    const dead = deadRow('a', 1_766_000_000, '2026-12-21T09:00:00Z');
+    const working = row('b', 1_765_000_000, '2026-12-01T00:00:00Z');
+    for (const rows of orders([dead, working])) expect(pickHubAccountRow(rows)).toBe(working);
+  });
+
+  it('is still the answer when no row can be renewed: the latest sign-in’s', () => {
+    const older = deadRow('a', 1_765_000_000, '2026-12-21T09:00:00Z');
+    const latest = deadRow('b', 1_766_000_000, '2026-12-20T10:00:00Z');
+    for (const rows of orders([older, latest])) expect(pickHubAccountRow(rows)).toBe(latest);
+  });
+});
+
+describe('pickHubAccountRow: after a command-line connect, which rewrites every row', () => {
+  const CONNECT = '2026-12-20T11:00:00.000Z';
+
+  it('the row that renewed the connect’s token wins over the row that still holds the spent one, though that one carries the later browser sign-in', () => {
+    // The state the old read left: the connect wrote one token on both rows, then one row alone was renewed. The
+    // other still holds the token that renewal spent; presenting it would end the sign-in at the hub.
+    const spent = connectRow('a', iatOf('2026-12-20T10:00:00Z'), CONNECT);
+    const renewed = row('b', iatOf('2026-12-10T10:00:00Z'), '2026-12-20T11:20:00Z');
+    for (const rows of orders([spent, renewed])) expect(pickHubAccountRow(rows)).toBe(renewed);
+  });
+
+  it('the same when the renewed row is the one with the later browser sign-in', () => {
+    const spent = connectRow('a', iatOf('2026-12-10T10:00:00Z'), CONNECT);
+    const renewed = row('b', iatOf('2026-12-20T10:00:00Z'), '2026-12-20T11:20:00Z');
+    for (const rows of orders([spent, renewed])) expect(pickHubAccountRow(rows)).toBe(renewed);
+  });
+
+  it('with no row touched since, either row holds the same token: the id decides', () => {
+    const a = connectRow('a', iatOf('2026-12-10T10:00:00Z'), CONNECT);
+    const b = connectRow('b', iatOf('2026-12-20T10:00:00Z'), CONNECT);
+    for (const rows of orders([a, b])) expect(pickHubAccountRow(rows)).toBe(a);
+  });
+
+  it('a browser sign-in after the connect wins over the connect', () => {
+    const connect = connectRow('a', iatOf('2026-12-20T10:00:00Z'), CONNECT);
+    const signedInAfter = row('b', iatOf('2026-12-20T12:00:00Z'), '2026-12-20T12:00:01Z');
+    for (const rows of orders([connect, signedInAfter])) expect(pickHubAccountRow(rows)).toBe(signedInAfter);
+  });
+
+  it('a browser sign-in in the same second as the connect, written after it, wins too', () => {
+    // An identity token's date is in whole seconds: it can read as earlier than a connect it followed.
+    const connect = connectRow('a', iatOf('2026-12-20T10:00:00Z'), '2026-12-20T11:00:00.200Z');
+    const signedInAfter = row('b', iatOf('2026-12-20T11:00:00Z'), '2026-12-20T11:00:00.800Z');
+    for (const rows of orders([connect, signedInAfter])) expect(pickHubAccountRow(rows)).toBe(signedInAfter);
+  });
+
+  it('a row the connect wrote is not hidden by a dead row written after it', () => {
+    const connect = connectRow('a', iatOf('2026-12-10T10:00:00Z'), CONNECT);
+    const dead = deadRow('b', iatOf('2026-12-20T10:00:00Z'), '2026-12-20T11:30:00Z');
+    for (const rows of orders([connect, dead])) expect(pickHubAccountRow(rows)).toBe(connect);
+  });
+
+  it('three rows: the renewed one wins over two that hold the spent token', () => {
+    const spentA = connectRow('a', iatOf('2026-12-20T10:00:00Z'), CONNECT);
+    const spentB = connectRow('b', null, CONNECT);
+    const renewed = row('c', iatOf('2026-12-01T10:00:00Z'), '2026-12-20T11:20:00Z');
+    for (const rows of orders([spentA, spentB, renewed])) expect(pickHubAccountRow(rows)).toBe(renewed);
   });
 });

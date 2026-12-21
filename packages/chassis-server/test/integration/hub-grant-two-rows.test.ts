@@ -30,6 +30,9 @@ import { DEFAULT_GRANT_DIALS, HubGrantService } from '@antasphere/chassis-server
  *    from the person;
  *  - the sign-out's hint names the latest sign-in's hub session;
  *  - the command-line connect, which writes every row, leaves a grant that rotates cleanly;
+ *  - a database where the connect's token was renewed on the OLDER row alone (the other state the old read left)
+ *    heals too: the row that still holds the spent token is never presented, though it carries the later sign-in;
+ *  - a row that can no longer be renewed never hides one that can, and the next browser sign-in is the one in use;
  *  - nothing deletes a row.
  */
 
@@ -92,23 +95,30 @@ function makeService(): HubGrantService {
 interface Row {
   id: string;
   refresh_token: string | null;
+  access_token: string | null;
   sid: string | null;
 }
 
 /** The person's rows of the hub's provider, in the table's PHYSICAL order (what an unordered read follows). */
 async function rows(): Promise<Row[]> {
   const res = await app.db.pool.query(
-    `SELECT id, refresh_token, id_token FROM account
+    `SELECT id, refresh_token, access_token, id_token FROM account
      WHERE provider_id = 'antasphere' AND user_id = $1 ORDER BY ctid`,
     [personId]
   );
-  return (res.rows as Array<{ id: string; refresh_token: string | null; id_token: string | null }>).map(
-    (r) => ({
-      id: r.id,
-      refresh_token: r.refresh_token,
-      sid: r.id_token ? ((decodeJwt(r.id_token).sid as string | undefined) ?? null) : null
-    })
-  );
+  return (
+    res.rows as Array<{
+      id: string;
+      refresh_token: string | null;
+      access_token: string | null;
+      id_token: string | null;
+    }>
+  ).map((r) => ({
+    id: r.id,
+    refresh_token: r.refresh_token,
+    access_token: r.access_token,
+    sid: r.id_token ? ((decodeJwt(r.id_token).sid as string | undefined) ?? null) : null
+  }));
 }
 
 /**
@@ -274,6 +284,73 @@ describe('two account rows for one person: the grant is the latest browser sign-
       await expireStoredAccess();
     }
     expect(hub.isFamilyDead(person.sub)).toBe(false);
+  });
+
+  it('a database where the connect’s token was renewed on the OLDER row alone heals too: the spent token is never presented', async () => {
+    // The other state the read with no order left behind. The connect wrote one refresh token on both rows; the
+    // read then found the older sign-in's row first and renewed it alone. The latest sign-in's row still holds the
+    // token that renewal spent: presenting it would end the person's sign-in at the hub.
+    const latest = (await rows()).find((r) => r.sid === 'hub-session-after')!;
+    const older = (await rows()).find((r) => r.sid === 'hub-session-before')!;
+    const raw = await symmetricDecrypt({ key: AUTH_SECRET, data: latest.refresh_token! });
+    await makeService().acquireFromConnect(personId, raw);
+    const connectWrote = (await rows()).find((r) => r.id === latest.id)!.refresh_token!;
+    // The old read, renewing the older row alone: the latest row is out of the read for that one renewal.
+    await app.db.pool.query(`UPDATE account SET refresh_token = NULL WHERE id = $1`, [latest.id]);
+    const renewedOnOlder = hub.refreshCount();
+    expect((await makeService().accessToken(personId)).kind).toBe('ok');
+    expect(hub.refreshCount()).toBe(renewedOnOlder + 1);
+    await app.db.pool.query(`UPDATE account SET refresh_token = $2 WHERE id = $1`, [latest.id, connectWrote]);
+
+    const state = await rows();
+    const spent = state.find((r) => r.id === latest.id)!;
+    const renewed = state.find((r) => r.id === older.id)!;
+    expect(spent.refresh_token).toBe(connectWrote);
+    expect(spent.access_token).toBeNull();
+    expect(renewed.refresh_token).not.toBe(connectWrote);
+    expect(renewed.access_token).toBeTruthy();
+
+    // After the upgrade: three renewals, whichever row comes first in the table, and the sign-in is alive.
+    for (const last of [spent.id, renewed.id, spent.id]) {
+      await moveLast(last);
+      await expireStoredAccess();
+      const before = hub.refreshCount();
+      expect((await makeService().accessToken(personId)).kind).toBe('ok');
+      expect(hub.refreshCount()).toBe(before + 1);
+    }
+    expect(hub.isFamilyDead(person.sub)).toBe(false);
+    expect((await rows()).find((r) => r.id === latest.id)!.refresh_token).toBe(connectWrote);
+  });
+
+  it('a row that can no longer be renewed never hides one that can, even with the latest sign-in and the last write', async () => {
+    const latest = (await rows()).find((r) => r.sid === 'hub-session-after')!;
+    await app.db.pool.query(
+      `UPDATE account SET refresh_token = NULL, access_token = NULL, access_token_expires_at = NULL,
+         updated_at = now() + interval '2 hours' WHERE id = $1`,
+      [latest.id]
+    );
+    await expireStoredAccess();
+    const before = hub.refreshCount();
+    expect((await makeService().accessToken(personId)).kind).toBe('ok');
+    expect(hub.refreshCount()).toBe(before + 1);
+    expect(hub.isFamilyDead(person.sub)).toBe(false);
+  });
+
+  it('the next browser sign-in is the one in use again, from its callback on', async () => {
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    await sso.ssoLogin(app, hub, {
+      ...person,
+      overrides: { scope: SCOPE_AFTER, idTokenSid: 'hub-session-third' }
+    });
+    const signedIn = (await rows()).find((r) => r.sid === 'hub-session-third')!;
+    const stored = await symmetricDecrypt({ key: AUTH_SECRET, data: signedIn.access_token! });
+    for (const last of (await rows()).map((r) => r.id)) {
+      await moveLast(last);
+      const before = hub.refreshCount();
+      const access = await makeService().accessToken(personId);
+      expect(access).toEqual({ kind: 'ok', accessToken: stored });
+      expect(hub.refreshCount()).toBe(before);
+    }
   });
 
   it('nothing deleted a row', async () => {
