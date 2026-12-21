@@ -37,8 +37,14 @@ import { HUB_SSO_PROVIDER_ID } from './hub-sso.js';
  * A database that already holds two rows therefore heals at the upgrade with no act from the person, in both
  * states the old read left behind: a browser sign-in whose row was never read (rule 2 names it, though the older
  * row was renewed after it), and a connect one row renewed alone (rule 3 names that row, though the other carries
- * the later browser sign-in). Presenting a spent refresh token would end the person's sign-in at the hub: the rule
- * never names a row whose token a sibling row is known to have renewed.
+ * the later browser sign-in). Presenting a spent refresh token would end the person's sign-in at the hub: while the
+ * row that renewed a token can still be renewed, the rule never names a sibling that holds the token it spent.
+ *
+ * One state is left as it is, on purpose: the row that renewed a connect's token then got the dead mark, and its
+ * sibling still holds the connect's spent token. Rule 1 leaves that sibling alone in the pool, so its token is
+ * presented once, the hub refuses it, and the person signs in again: where the dead mark had already brought them.
+ * The date of rule 2 also sets the hub's clock (the identity token) beside this service's (a connect's write): a
+ * hub ahead by more than the time between a browser sign-in and a connect could rank the two the wrong way round.
  */
 
 /** The columns the pick ranks on. Never a token's value, save the identity token it takes the issue date of. */

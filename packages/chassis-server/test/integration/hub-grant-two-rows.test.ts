@@ -292,7 +292,11 @@ describe('two account rows for one person: the grant is the latest browser sign-
     // token that renewal spent: presenting it would end the person's sign-in at the hub.
     const latest = (await rows()).find((r) => r.sid === 'hub-session-after')!;
     const older = (await rows()).find((r) => r.sid === 'hub-session-before')!;
-    const raw = await symmetricDecrypt({ key: AUTH_SECRET, data: latest.refresh_token! });
+    // The token the connect brings is the one still alive. The case above left it on whichever row the rule named
+    // when both rows tied, down to the id, and the first row's id is drawn at random: it is the row that holds an
+    // access token, not always the latest sign-in's.
+    const live = (await rows()).find((r) => r.access_token !== null)!;
+    const raw = await symmetricDecrypt({ key: AUTH_SECRET, data: live.refresh_token! });
     await makeService().acquireFromConnect(personId, raw);
     const connectWrote = (await rows()).find((r) => r.id === latest.id)!.refresh_token!;
     // The old read, renewing the older row alone: the latest row is out of the read for that one renewal.
