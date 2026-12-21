@@ -95,8 +95,9 @@ export class HubLogoutService {
    * The hub end-session URL for this user's CURRENT hub session, or null
    * when no usable hub leg exists (no `antasphere` account row, no stored
    * id_token, an expired stored id_token with no renewed one, a sid-less
-   * pre-flip id_token, or an unreachable/endpoint-less discovery document). The caller revokes the local session and clears
-   * the hint EITHER WAY — null only means the browser skips the hub bounce.
+   * pre-flip id_token, or an unreachable/endpoint-less discovery
+   * document). The caller revokes the local session and clears the hint
+   * EITHER WAY — null only means the browser skips the hub bounce.
    */
   async endSessionUrl(userId: string): Promise<string | null> {
     try {
