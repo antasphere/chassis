@@ -14,7 +14,8 @@ import { DEFAULT_GRANT_DIALS, HubGrantService } from '@antasphere/chassis-server
  *  - null when the answer carries none, and null when the grant is dead (nothing presented);
  *  - the renewal rotates the refresh token as any other, and the row's `id_token` is left byte-equal: it stays the
  *    browser sign-in's;
- *  - two calls at once for one person share ONE renewal and answer the same token;
+ *  - two calls at once for one person share ONE renewal and answer the same token; two calls one after the other
+ *    each make their own, and no finished call is kept;
  *  - no identity token is kept in memory, neither after an ordinary renewal nor after a completed call;
  *  - a grant without `openid` gets no identity token from the hub, so the call answers null (the grant still
  *    rotates).
@@ -192,6 +193,20 @@ describe('HubGrantService.renewIdentityToken (PRDCT-6831)', () => {
     expect(both[1]).toBe(both[0]);
     expect(decodeJwt(both[0]!).sid).toBe('hub-session-renew-1');
     expect(hub.refreshCount()).toBe(refreshes + 1);
+  });
+
+  it('two calls one after the other each make their own renewal, and no finished call is kept', async () => {
+    const service = makeService();
+    const flights = () =>
+      (Reflect.get(service, 'idTokenFlights') as Map<string, Promise<string | null>>).size;
+    const refreshes = hub.refreshCount();
+    const first = await service.renewIdentityToken(personId);
+    expect(flights()).toBe(0);
+    const second = await service.renewIdentityToken(personId);
+    expect(flights()).toBe(0);
+    expect(first).toBeTruthy();
+    expect(second).toBeTruthy();
+    expect(hub.refreshCount()).toBe(refreshes + 2);
   });
 
   it('keeps no identity token in memory: after an ordinary renewal, and after a completed call', async () => {

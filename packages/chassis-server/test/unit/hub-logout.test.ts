@@ -195,6 +195,21 @@ describe('HubLogoutService.endSessionUrl: the grace the hub itself gives an expi
     );
   });
 
+  it('presents the stored token within the grace when the renewal gives a token without sid', async () => {
+    const stored = await token({ exp: IN_GRACE, sid: 'sid-1' });
+    const renewed = await token({ exp: NOW_S + 3600 });
+    const { svc, log } = service(stored, async () => renewed);
+    expect(hintOf(await svc.endSessionUrl('user-1'))).toBe(stored);
+    expect(log.info).not.toHaveBeenCalled();
+  });
+
+  it('follows the hub at the boundary: at exactly 24 hours past the expiry the stored token is still presented, one second later it is not', async () => {
+    const atBoundary = await token({ exp: NOW_S - 24 * 3600, sid: 'sid-1' });
+    expect(hintOf(await service(atBoundary, async () => null).svc.endSessionUrl('user-1'))).toBe(atBoundary);
+    const justPast = await token({ exp: NOW_S - 24 * 3600 - 1, sid: 'sid-1' });
+    expect(await service(justPast, async () => null).svc.endSessionUrl('user-1')).toBeNull();
+  });
+
   it('still prefers the renewed token within the grace', async () => {
     const stored = await token({ exp: IN_GRACE, sid: 'sid-1' });
     const renewed = await token({ exp: NOW_S + 3600, sid: 'sid-1' });

@@ -136,7 +136,7 @@ export class HubLogoutService {
         if (renewed) {
           idToken = renewed.token;
           claims = renewed.claims;
-        } else if ((claims.exp as number) * 1000 + this.hintGraceMs <= this.now()) {
+        } else if ((claims.exp as number) * 1000 + this.hintGraceMs < this.now()) {
           this.opts.logger.info({ userId }, 'stored id_token expired and no renewed one: local signout only');
           return null;
         }
@@ -167,7 +167,7 @@ export class HubLogoutService {
   }
 
   /**
-   * A renewed identity token that is a JWT with its own `exp` in the future, else null (a throw included, and a
+   * A renewed identity token that is a JWT with its own `exp` in the future and a `sid`, else null (a throw included, and a
    * renewal that has not answered within `renewTimeoutMs`, which is left to finish on its own).
    */
   private async renewedIdToken(userId: string): Promise<{ token: string; claims: JWTPayload } | null> {
@@ -195,6 +195,8 @@ export class HubLogoutService {
       return null;
     }
     if (typeof claims.exp !== 'number' || this.isExpired(claims)) return null;
+    // Without a `sid` the hub cannot act on it: not a usable renewal, so the stored token keeps its turn.
+    if (typeof claims.sid !== 'string' || !claims.sid) return null;
     return { token, claims };
   }
 
