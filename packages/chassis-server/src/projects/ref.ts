@@ -17,8 +17,9 @@ import { projects, type DbConn } from '@antasphere/chassis-db';
  * `null` = no project of this workspace carries that slug, or the text is
  * neither an id nor a slug. A resolved id grants nothing: a tool's own route
  * still asks the access rule (`projectGrantPredicate`) with it, and answers
- * 404 to whoever cannot read the project, so a slug's existence is no more
- * probeable than an id's.
+ * 404 to whoever cannot read the project, so a READ by slug tells no more
+ * than a read by id. (A slug WRITE is another matter: where members may
+ * write slugs, 409 `slug_taken` says a name is held, by uniqueness itself.)
  */
 export async function projectIdByRef(conn: DbConn, workspaceId: string, ref: string): Promise<string | null> {
   if (isUuidShaped(ref)) return ref.toLowerCase();

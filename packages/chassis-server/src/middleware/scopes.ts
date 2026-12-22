@@ -52,7 +52,11 @@ export interface ScopeAllowlistOptions<S extends string> {
  * reads under the read scope, writes under the write scope. Anything else
  * under `/projects` answers null HERE, so a tool's own route on a project (its
  * link to the project, say) is the tool's rule to open, and an unknown shape
- * stays closed.
+ * stays closed. One shape widened with 2.3.0: a SINGLE segment under
+ * `/projects` is the `{id}` of a project, its id or its slug, so a one-word
+ * route of a tool's own mounted there reads as a project to this rule (GET
+ * under the read scope, PATCH under the write scope) before the tool's rule
+ * is asked. A tool mounts its own routes deeper, or elsewhere.
  */
 const PROJECT_ID = '[0-9a-fA-F-]{36}';
 /**

@@ -22,8 +22,11 @@ them on the mirrored team (`workspace_teams.kind`, `.project_key`). The teams ro
 (`kind`, `projectKey` on every team). A hub serves the two fields from its contract 0.24.1 on
 (`@antasphere/contract`).
 
-- **A hub that sends no `kind`** (an older hub, or a hub rolled back) changes nothing: the stored kind
-  stays, no project is bound, no project is unbound. The chassis runs against it as 2.2 did.
+- **A hub that sends no `kind`** (an older hub, or a hub rolled back) teaches the chassis nothing:
+  the kind and the key stored earlier stay as they are, and no project is unbound. Against a hub that
+  never sent one, nothing binds and the chassis runs as 2.2 did. After a rollback, a team mirrored as
+  a project's while the hub spoke is still one here, so a slug written with its key still binds to
+  it.
 - **A project team whose key is not a slug** (absent, malformed, shaped like an id) is read as an
   ordinary team and said in the log. It binds nothing.
 
@@ -43,7 +46,12 @@ one place take either.
   workspace a hub manages, in a tool that binds: an owner or an admin of the workspace only. A member
   is answered 403 `slug_restricted`. A slug there is a claim on a project team's name; a member who
   could write one could name a project after a team and read what that team later puts in it. A
-  member's way to the project of a team they sit in is `ensure` (below).
+  member's way to the project of a team they sit in is `ensure` (below). **Removing** a slug is not
+  such a claim: a member who manages a project that is bound to nothing may clear its slug (`null`),
+  whoever gave it.
+- **A slug says a name is taken.** Where members may write slugs, 409 `slug_taken` tells a member
+  that some project of the workspace carries that name, including one they cannot read. It tells
+  nothing else about it, and reading it by that slug still answers 404.
 
 ## 3. The binding
 
@@ -53,16 +61,23 @@ writes a slug. In a workspace the hub manages, and nowhere else:
 - **Bind.** A project bound to nothing, whose slug is the key of a project team no other project
   holds, is bound to that team: `projects.hub_team_id` takes the team's id at the hub.
 - **The managed entry.** A bound project holds one `project_teams` entry for its team, at the role
-  you declared. It is marked `managed: true` in the members list. A change of its role and its
-  removal answer 403 `managed_by_hub`, to a manager and to an owner alike, with the hub's address in
+  you declared, written in the same transaction as the bind: a project is never bound without it. It
+  is marked `managed: true` in the members list. A change of its role and its removal answer 403
+  `managed_by_hub`, to a manager and to an owner alike, with the hub's address in
   `details.manageUrl`. Every pass writes it again, role included, so a row changed behind the routes
   is put back.
+- **An entry written by hand for that same team is taken over.** One entry at the declared role is
+  the rule, so a team a manager had put on the project at `manager` holds `editor` (your declared
+  role) from the binding on, and the entry goes with the binding when the team is retired. The audit
+  of that binding says the role the entry had (`metadata.replacedRole`). Read what would be taken
+  over before a team is marked as a project's ([below](#before-existing-teams-are-marked)).
 - **Follow.** The binding is by the team's id. When the team's key changes at the hub, the project's
   slug changes with it. The slug of a bound project is therefore not changed by hand: `PATCH` with
   another slug, or with `null`, answers 403 `managed_by_hub`.
 - **A name that is taken.** When the team's new key is the slug of another project of the workspace,
-  the binding stands, the slug stays where it was, the conflict is logged, and every pass tries again
-  until the name is free.
+  the binding stands and the project is not written at all: its slug stays where it was, the conflict
+  is logged once, and every pass looks again until the name is free. A project waiting for a name
+  takes nobody else's: in a chain of renames whose last name is held, every project keeps its own.
 - **Unbind.** When the team is gone from the hub, or is no longer a project team, the project is
   unbound and the managed entry dropped. The project, its content, its slug and every person's own
   entry stay. A new project team of the same key binds it again.
@@ -72,8 +87,10 @@ entry and their teams' entries, a guest holds nothing through a team, and an own
 as a manager everywhere (`projectGrantPredicate`).
 
 Each change is audited as the system's own (`project.team_bind`, `project.team_unbind`,
-`project.slug_follow`, actor `system`, `metadata.reason: 'hub_reconcile'`) and counted
-(`hub_project_bindings_total{change}`).
+`project.slug_follow`, actor `system`) and counted (`hub_project_bindings_total{change}`), whoever
+made it. `metadata.reason` says who: `hub_reconcile` (a pass), `slug_write` (a slug written at create
+or by an edit), `ensure`, or `tool` (your own `core.projects.bind`); for a request,
+`metadata.byUserId` is the person whose request it was.
 
 Two things to know before you rely on it:
 
@@ -107,8 +124,46 @@ export const tool: ToolDefinition<Env, Domain> = {
 - A value the type would refuse (a role outside the three, a guard that is no function) stops the
   boot, naming the field.
 
-The guard reads; it never writes. It runs on the connection the binding runs on, which is a
-transaction when a slug write triggered it. It is asked once per run for each candidate.
+The guard reads; it never writes. It runs in a transaction of its own on the connection the binding
+runs on (a savepoint when a slug write triggered it), and it is asked once per run for each
+candidate.
+
+**Write a guard to answer, not to throw.** A guard that throws refuses that one project for that
+run: the error is logged (`project binding: the tool's guard threw`) and reported with the project,
+the other projects of the pass are bound, and the request that wrote the slug is answered as if the
+guard had said no (the slug is written, the project stays unbound, the next pass asks again). So a
+guard whose own read keeps failing keeps a project unbound: catch your read errors and decide what
+they mean.
+
+### Turning the binding off
+
+A tool that bound projects and later declares `projectTeams: false` gets them back as its own. From
+that boot on no project is answered as bound (`hubTeamId: null`), no entry as managed, and the two
+refusals `managed_by_hub` never fire: the entries the binding wrote are ordinary entries a manager
+changes or removes, and the slugs are changed by hand. Nothing is deleted by the switch and nobody
+loses access by it. Declared again later, the binding takes up where the rows are: a project still
+pointing at its team is bound again, one whose team is gone is unbound.
+
+### Before existing teams are marked
+
+A team the hub already serves becomes a project's team when the hub marks it (`kind: project`, its
+key). When a project of that slug exists here, the binding then takes over any entry a manager had
+written for that team (above). This read lists them, with the role each holds today, for a hub whose
+project teams carry a slug of the form `project-<key>`:
+
+```sql
+SELECT w.name AS workspace, p.slug AS project, t.slug AS team, pt.role
+  FROM project_teams pt
+  JOIN workspace_teams t ON t.id = pt.team_id
+  JOIN projects p ON p.id = pt.project_id
+  JOIN workspaces w ON w.id = p.workspace_id
+ WHERE t.hub_team_id IS NOT NULL
+   AND t.slug LIKE 'project-%'
+   AND p.hub_team_id IS DISTINCT FROM t.hub_team_id
+ ORDER BY 1, 2, 3;
+```
+
+A row whose role is above the role you declare is a team that will hold less after the mark.
 
 ## 5. `ensure`: the project of a slug
 
@@ -121,7 +176,10 @@ transaction when a slug write triggered it. It is asked once per run for each ca
   declared `createOnDemand`; the workspace is managed by a hub and mirrors a project team of that
   key; the caller is an owner or an admin, or sits in that team on a live membership that is not a
   guest's; and the binding took (your guard said yes). When the team was made at the hub a moment
-  ago, the route refreshes the caller's teams once and looks again.
+  ago, the route reads the hub once and looks again before it answers 404: the caller's own teams,
+  and the organization's whole team list, so an owner or an admin who is not seated in the new team
+  gets the project at the first call too. That read is bounded: one forced pass per person per five
+  seconds, one read of the team list per organization per second.
 - **What is created** is named after the team, bound in the same transaction, and gives its creator
   no entry of their own: its people are its team's, at the role you declared.
 - Two callers at once make one project. A guest is refused as on every project route (403
@@ -131,8 +189,10 @@ From the SDK: `client.ensureProject(slug)`. From the CLI: `<tool> projects ensur
 
 ## 6. A project on your own command line
 
-Your tool's commands and routes that take a project take the slug or the id with no work on your
-side:
+The chassis's own routes (`/projects/{id}` and below) take the slug or the id with no work on your
+side. A route or a command of YOUR tool that takes a project takes what you make it take: a path
+parameter you validate as a uuid still refuses a slug, until you resolve the reference yourself.
+The pieces for that:
 
 - **In a command** (`--project <project>`): `resolveProject(client, ref)` from
   `@antasphere/chassis-cli` reads the project and prints the usual sentence when there is none; then
@@ -142,8 +202,10 @@ side:
 - **In your server code**: `core.projects.idByRef(workspaceId, ref)` gives the id (it grants
   nothing: ask `projectGrantPredicate` with the id, as for any project).
 - **When your own code writes a project's slug** (not through the chassis routes), call
-  `core.projects.bind(workspaceId, { projectId })` right after, inside the same transaction when you
-  have one (`conn`), so the project binds at once instead of at the next pass.
+  `core.projects.bind(workspaceId, { projectId })` right after, so the project binds at once instead
+  of at the next pass. Inside your own transaction pass it as `conn` and make the call its last
+  statement: what it changed is audited at once, and an audit line for a write you then roll back
+  would stay.
 
 ## 7. Adopting it
 
@@ -157,6 +219,16 @@ The wire grows and nothing is removed: `slug` and `hubTeamId` on a project, `man
 entry of a project, `kind` and `projectKey` on a team. A test of your own that pins a whole body
 takes the new keys. A request for `/projects/<something that is no id>` answered 400 before; a
 well-formed slug that names nothing now answers 404.
+
+Two more things move:
+
+- **A route of your own at `/api/v1/projects/<one word>`.** The scope rule of the chassis now reads
+  any such path as a project named by its slug: a machine key with the read scope may `GET` it and
+  one with the write scope may `PATCH` it, before your own scope rule is asked. A tool that mounted
+  a route of its own there (none of ours does) moves it, or names it in its own scope rule knowing
+  that.
+- **`<tool> projects list` prints one more column**, the slug (`-` when there is none), after the
+  id. A script that cuts the text output by position reads `--json` instead.
 
 ## 8. Testing it
 
