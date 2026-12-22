@@ -585,8 +585,12 @@ export class ChassisClient<TScope extends string> {
    * Release a bound project from its project team (workspace owner or admin;
    * `id` is the project's id or its slug). The team's entry is dropped and the
    * slug cleared, so nothing binds the project again until it is given the
-   * slug again; the project and its content stay. 409 `project_not_bound` on
-   * a project bound to no team.
+   * slug again; the project and its content stay. The team is free from then
+   * on: on a tool that creates on demand, the slug may be taken by a new
+   * project the next time a seated person asks for it (`ensureProject`), and
+   * giving it back to this one then answers 409 `slug_taken`, whose
+   * `details.heldBy` names the project that holds it. 409 `project_not_bound`
+   * on a project bound to no team.
    */
   releaseProject(id: string): Promise<ProjectReleaseResult> {
     return this.request('POST', `/projects/${encodeURIComponent(id)}/release`);

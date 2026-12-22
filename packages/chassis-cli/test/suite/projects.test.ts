@@ -602,6 +602,9 @@ describe(`${bin} projects`, () => {
       'Releasing "Atlas" takes its team "Atlas team" (2 members, editor) off the project'
     );
     expect(h.err()).toContain('clears its slug "atlas"');
+    expect(h.err()).toContain(
+      'the slug may be taken by a new project the next time a person of that team asks for it'
+    );
     expect(h.err()).toContain('Rerun with --yes');
     expect(h.out()).toBe('');
   });
@@ -787,6 +790,26 @@ describe(`${bin} projects`, () => {
     expect(refused.err()).toContain("That team is the project's own team");
     expect(refused.err()).toContain('https://account.example');
     expect(refused.err()).not.toContain('terse wire message');
+  });
+
+  it('a slug that is taken names the project that holds it, when the server says which', async () => {
+    const named = harness([
+      {
+        status: 409,
+        body: {
+          error: {
+            code: 'slug_taken',
+            message: 'terse wire message',
+            details: { heldBy: { id: 'p-2', name: 'Atlas again' } }
+          }
+        }
+      }
+    ]);
+    expect(await run(['projects', 'update', 'p-1', '--slug', 'atlas', ...WIRED], named.io)).toBe(1);
+    expect(named.err()).toContain(
+      'Another project of this workspace already has that slug: "Atlas again" (p-2).'
+    );
+    expect(named.err()).not.toContain('terse wire message');
   });
 
   // ── the command tree ───────────────────────────────────────────────────────

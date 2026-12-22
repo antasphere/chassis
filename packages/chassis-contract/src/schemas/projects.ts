@@ -257,7 +257,8 @@ export type ProjectEnsureResult = z.infer<typeof projectEnsureResultSchema>;
  * `POST /projects/{id}/release`: a bound project taken back from its team by
  * an owner or an admin of the workspace. The team's entry is dropped and the
  * project's slug cleared, so nothing binds it again until someone gives it
- * the slug again; the project and its content stay.
+ * the slug again; the project and its content stay. The team is free from
+ * then on, for another project of that slug.
  */
 export const projectReleaseResultSchema = z.object({
   /** The project after the release: no slug, bound to no team. */

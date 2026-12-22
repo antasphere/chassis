@@ -1475,6 +1475,7 @@ export function createApiApp<
     clientIp,
     logger,
     workspaceExportRoute: tool.scopes.contractRoutes.workspaceExportRoute,
+    projectsBind: deps.projectTeams !== null,
     // The tool's export entries, bound to its domain once, here. No slot: no field.
     ...(tool.api.exportEntries ? { exportEntries: tool.api.exportEntries(deps.domain) } : {})
   });

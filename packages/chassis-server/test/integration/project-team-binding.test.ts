@@ -849,6 +849,22 @@ describe('a tool that declares projectTeams: false', () => {
     expect(ensure.status).toBe(404);
     const found = await asQuin('/projects/ensure', { method: 'POST', body: { slug: 'hers' } });
     expect(found.status).toBe(200);
+
+    // A name that is held: the refusal names the holder to who reads it, and to nobody else.
+    const hers = await asQuin('/projects', { method: 'POST', body: { name: 'Twice', slug: 'hers' } });
+    expect(hers.status).toBe(409);
+    expect((await readJson(hers)).error).toMatchObject({
+      code: 'slug_taken',
+      details: { heldBy: { id: (await readJson(own)).id, name: 'Hers' } }
+    });
+    // Quin does not read Pia's project: she learns the name is held, and nothing about what holds it.
+    const pias = await asQuin('/projects', { method: 'POST', body: { name: 'Mine', slug: 'offkey' } });
+    expect(pias.status).toBe(409);
+    const refusal = (await readJson(pias)).error;
+    expect(refusal).toEqual({
+      code: 'slug_taken',
+      message: 'Another project of this workspace already uses that slug'
+    });
   });
 });
 

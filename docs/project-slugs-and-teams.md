@@ -40,7 +40,8 @@ one place take either.
   so the SDK, the CLI and the agent tools pass what they were given. A slug that names nothing the
   caller reads answers 404, like an id.
 - `POST /projects` takes an optional `slug`; `PATCH /projects/{id}` sets one, changes it, or removes
-  it with `null`. A slug another project of the workspace holds answers 409 `slug_taken`.
+  it with `null`. A slug another project of the workspace holds answers 409 `slug_taken`, which names
+  that project when the caller reads it (`details.heldBy`: its id and its name).
 - **Who writes a slug by hand.** On a self-hosted instance, in a workspace the tool created itself,
   and in a tool that declares `projectTeams: false`: whoever may create or manage the project. In a
   workspace a hub manages, in a tool that binds: an owner or an admin of the workspace only. A member
@@ -50,8 +51,9 @@ one place take either.
   such a claim: a member who manages a project that is bound to nothing may clear its slug (`null`),
   whoever gave it.
 - **A slug says a name is taken.** Where members may write slugs, 409 `slug_taken` tells a member
-  that some project of the workspace carries that name, including one they cannot read. It tells
-  nothing else about it, and reading it by that slug still answers 404.
+  that some project of the workspace carries that name, including one they cannot read. Of a project
+  they cannot read it tells nothing else (no `details.heldBy`), and reading it by that slug still
+  answers 404.
 
 ## 3. The binding
 
@@ -82,6 +84,11 @@ writes a slug. In a workspace the hub manages, and nowhere else:
 - **Unbind.** When the team is gone from the hub, or is no longer a project team, the project is
   unbound and the managed entry dropped. The project, its content, its slug and every person's own
   entry stay. A new project team of the same key binds it again.
+- **Writers that meet.** Every step takes project rows in the order of their ids, so two passes at
+  the same moment wait for each other and neither is ended. A step that still loses a deadlock to a
+  writer of your own (one that takes project rows in another order) is not an error: the pass says
+  so in a warning, reads again once, and its report carries what it then wrote. Lost a second time,
+  the step is left to the next pass.
 
 Access itself did not change in kind: a person's role on a project is still the highest of their own
 entry and their teams' entries, a guest holds nothing through a team, and an owner or an admin acts
@@ -146,6 +153,30 @@ changes or removes, and the slugs are changed by hand. Nothing is deleted by the
 loses access by it. Declared again later, the binding takes up where the rows are: a project still
 pointing at its team is bound again, one whose team is gone is unbound.
 
+Two things to read before you turn it on, again or for the first time on a tool that ran with `false`:
+
+- **Every slug written meanwhile is a claim.** While a tool binds nothing, any project manager writes
+  any slug (it is only a name there). Once the tool binds, a project whose slug is the key of a
+  project team is bound to that team, whoever wrote the slug: the team's people work in a project a
+  member made, and its maker reads what they put there. `slug_restricted` is what prevents this on a
+  tool that binds, and it was not in force. This read lists the projects the first pass would bind:
+
+  ```sql
+  SELECT w.name AS workspace, p.slug AS project, p.created_by, t.slug AS team
+    FROM projects p
+    JOIN workspaces w ON w.id = p.workspace_id AND w.central_account_id IS NOT NULL
+    JOIN workspace_teams t
+      ON t.workspace_id = p.workspace_id AND t.kind = 'project' AND t.project_key = p.slug
+   WHERE p.hub_team_id IS NULL
+   ORDER BY 1, 2;
+  ```
+
+  Clear the slugs that should not bind, or declare a guard that proves more than the name.
+
+- **The export answers like the routes.** With `projectTeams: false` a project's `hubTeamId` is
+  `null` in the workspace export too. The stored column is kept in the database, since it is what a
+  later boot that binds again reads.
+
 ### Releasing one project
 
 `projectTeams: false` is the exit for a whole tool. One project has its own: an owner or an admin of
@@ -154,8 +185,17 @@ the workspace releases it from its team, in the tool, with no SQL.
 - **What it does.** In one transaction the team's entry is dropped, the project is bound to nothing
   and its slug is cleared. The slug goes because it is what binds: a released project that kept its
   team's key would be bound again by the next pass. The project, everything in it and every entry a
-  person holds on it stay; the team's people keep only the access they hold in their own name. Giving
-  the project the slug again binds it again. An archived project is released like a live one.
+  person holds on it stay; the team's people keep only the access they hold in their own name. An
+  archived project is released like a live one.
+- **After it.** The team is free: it is bound to no project, and it binds to whichever project next
+  carries its key. Giving the released project the slug again binds it again. On a tool that creates
+  on demand (`createOnDemand: true`), the slug may be taken by a new project the next time a seated
+  person asks for it: the next `ensure` of that slug by a person seated in the team, an owner or an
+  admin makes a **new, empty** project for the team, and that is the team's project in the tool from
+  then on. The released project and its content stay closed to the team, and giving it the slug again
+  then answers `409 slug_taken`, which names the project that holds the slug, until that one is
+  released in turn. To keep a team out for good, retire it or rename it at the hub: the
+  release closes one project, it does not close the team's name.
 - **Who may.** An owner or an admin of the workspace. A reader who is neither is answered
   `403 forbidden`, a project manager included; a project bound to no team answers
   `409 project_not_bound`; a project the caller cannot read answers 404, as everywhere.

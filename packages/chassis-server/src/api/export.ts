@@ -49,6 +49,12 @@ export interface ExportRouteDeps {
   workspaceExportRoute: ScopeRoutes['workspaceExportRoute'];
   /** The tool's `api.exportEntries` slot, already bound to its domain. Absent = the chassis sections only. */
   exportEntries?: ExportEntriesFn;
+  /**
+   * Whether the tool binds projects to their teams (its `projectTeams` slot).
+   * false = a project's `hubTeamId` is exported as null, as the routes answer
+   * it: a value stored before the slot was turned off binds nothing.
+   */
+  projectsBind?: boolean;
 }
 
 /** One entry a tool adds to the bundle: written as `<name>.json`, its rows as a JSON array. */
@@ -333,7 +339,12 @@ export function registerExportRoutes(api: OpenAPIHono, deps: ExportRouteDeps): v
         .from(projects)
         .where(eq(projects.workspaceId, workspaceId))
         .orderBy(asc(projects.createdAt), asc(projects.id));
-      zip.addBuffer(jsonBuffer(projectRows), 'projects.json');
+      zip.addBuffer(
+        jsonBuffer(
+          deps.projectsBind === false ? projectRows.map((p) => ({ ...p, hubTeamId: null })) : projectRows
+        ),
+        'projects.json'
+      );
 
       const projectMemberRows = await db
         .select({

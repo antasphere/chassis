@@ -274,8 +274,17 @@ describe('a tool that bound projects, then declares projectTeams: false', () => 
     const asMia = call(off, mia, ws);
     // Nothing was deleted and nobody lost access.
     expect((await asMia('/projects/three')).body).toMatchObject({ myRole: 'editor' });
-    // Nothing reads as the hub's any more.
+    // Nothing reads as the hub's any more, in the routes and in the export alike.
     expect((await asOlga('/projects/three')).body).toMatchObject({ slug: 'three', hubTeamId: null });
+    expect(await projectRow(off, project.id)).toMatchObject({ hub_team_id: team(20) });
+    const exported = await off.app.request('/api/v1/workspace/export', {
+      headers: { cookie: olga.cookie, 'x-workspace-id': ws, 'x-forwarded-for': sso.nextIp() }
+    });
+    expect(exported.status).toBe(200);
+    const bundle = new AdmZip(Buffer.from(await exported.arrayBuffer()));
+    expect(JSON.parse(bundle.readAsText('projects.json'))).toMatchObject([
+      { slug: 'three', hubTeamId: null }
+    ]);
     const listed = (await asOlga('/projects/three/members')).body.members as Array<Record<string, unknown>>;
     const entry = listed.find((m) => m.kind === 'team')!;
     expect(entry).toMatchObject({ managed: false, role: 'editor' });
@@ -638,7 +647,7 @@ describe('an owner releases one bound project', () => {
   }
 
   it('the team’s entry and the slug go, the project and people’s own entries stay, no pass binds it again, and the slug given again binds again', async () => {
-    const { app, O, ws, olga, asOlga } = await world(40, {}, [projectTeam(400, 'rel')]);
+    const { app, O, ws, olga, asOlga } = await world(60, {}, [projectTeam(400, 'rel')]);
     const mia = person('w40-mia', O, 'member');
     const max = person('w40-max', O, 'member');
     const zoe = person('w40-zoe', O, 'member');
@@ -720,6 +729,44 @@ describe('an owner releases one bound project', () => {
     const back = await asOlga(`/projects/${project.id}`, 'PATCH', { slug: 'rel' });
     expect(back.body).toMatchObject({ slug: 'rel', hubTeamId: team(400) });
     expect((await asMia('/projects/rel')).body).toMatchObject({ myRole: 'editor' });
+  });
+
+  it('on a tool that creates on demand, the released slug is taken by a new project at a seated person’s next ensure, and the owner who gives it back is told which project holds it', async () => {
+    const { app, O, ws, asOlga } = await world(62, { createOnDemand: true }, [projectTeam(620, 'again')]);
+    const mia = person('w62-mia', O, 'member');
+    seat(mia, [projectTeam(620, 'again')]);
+    mia.cookie = await sso.ssoLogin(app, hub, mia.fixture);
+    const asMia = call(app, mia, ws);
+    const first = (await asOlga('/projects', 'POST', { name: 'First', slug: 'again' })).body;
+    expect((await asOlga('/projects/again/release', 'POST')).status).toBe(200);
+
+    // The team is free: the next ensure of a person seated in it makes the team a new, empty project.
+    const ensured = await asMia('/projects/ensure', 'POST', { slug: 'again' });
+    expect(ensured.status).toBe(201);
+    const second = ensured.body.project;
+    expect(second.id).not.toBe(first.id);
+    expect(second).toMatchObject({ slug: 'again', hubTeamId: team(620) });
+    expect((await asMia(`/projects/${first.id}`)).status).toBe(404);
+
+    // The owner who gives the released project its slug back is refused, and told who holds it.
+    const back = await asOlga(`/projects/${first.id}`, 'PATCH', { slug: 'again' });
+    expect(back.status).toBe(409);
+    expect(back.body.error).toMatchObject({
+      code: 'slug_taken',
+      details: { heldBy: { id: second.id, name: second.name } }
+    });
+    expect(back.body.error.message).toContain(`"${second.name}"`);
+    // So does a create under that slug.
+    const made = await asOlga('/projects', 'POST', { name: 'Third', slug: 'again' });
+    expect([made.status, made.body.error.details]).toEqual([
+      409,
+      { heldBy: { id: second.id, name: second.name } }
+    ]);
+    // Released in turn, the slug is free and the first project takes it and binds again.
+    expect((await asOlga('/projects/again/release', 'POST')).status).toBe(200);
+    const again = await asOlga(`/projects/${first.id}`, 'PATCH', { slug: 'again' });
+    expect([again.status, again.body.hubTeamId]).toEqual([200, team(620)]);
+    expect(await entries(app, second.id)).toEqual([]);
   });
 
   it('an archived project is released like a live one, an admin may, and a tool that binds nothing has nothing to release', async () => {
@@ -846,7 +893,7 @@ describe('an owner releases one bound project', () => {
   }, 240_000);
 
   it('core.projects.release, for a tool’s own code: it undoes the binding, hands the recorder what it undid, and follows the caller’s transaction', async () => {
-    const { app, ws } = await world(46, {}, [projectTeam(460, 'tool')]);
+    const { app, ws } = await world(61, {}, [projectTeam(460, 'tool')]);
     const id = await insertProject(app, ws, 'tool');
     const recorded: Array<{ reason: string; userId: string | undefined; released: unknown }> = [];
     const quiet = { warn() {}, info() {}, error() {}, debug() {} } as never;
@@ -959,6 +1006,137 @@ describe('what the second round of the verifier found no test for', () => {
     expect(reads() - before).toBe(1);
     expect((await asAda('/projects/ensure', 'POST', { slug: 'nope-two' })).status).toBe(404);
     expect(reads() - before).toBe(1);
+  });
+
+  it('runs that rename and put entries back at once never lock each other out: no run throws and Postgres sees no deadlock', async () => {
+    const K = 8;
+    const { app, ws } = await world(
+      51,
+      {},
+      Array.from({ length: K }, (_, i) => projectTeam(510 + i, `d${i}`))
+    );
+    for (let i = 0; i < K; i++) await insertProject(app, ws, `d${i}`);
+    const thrown: string[] = [];
+    const run = () =>
+      bindWorkspaceProjects(app.db.db, ws, { role: 'editor', createOnDemand: false }).catch((e: unknown) => {
+        thrown.push(String((e as { cause?: Error }).cause?.message ?? (e as Error).message));
+      });
+    await run();
+    const deadlocks = async () => {
+      // The counter is flushed a moment after the transaction that lost.
+      await new Promise((r) => setTimeout(r, 1_200));
+      const [row] = await rows(
+        app,
+        `SELECT deadlocks::int AS n FROM pg_stat_database WHERE datname = current_database()`
+      );
+      return row.n as number;
+    };
+    const before = await deadlocks();
+    for (let round = 0; round < 40; round++) {
+      // Entries lowered and dropped behind the routes, and every team's key moved to another project's slug.
+      await rows(app, `UPDATE project_teams SET role = 'viewer' WHERE random() < .7`);
+      await rows(app, `DELETE FROM project_teams WHERE random() < .3`);
+      await Promise.all([
+        rows(
+          app,
+          `UPDATE workspace_teams SET project_key = 'd' || ((right(hub_team_id, 1)::int + $1) % ${K})
+            WHERE workspace_id = $2 AND kind = 'project'`,
+          [round % K, ws]
+        ),
+        ...Array.from({ length: 6 }, run)
+      ]);
+    }
+    expect(thrown).toEqual([]);
+    expect((await deadlocks()) - before).toBe(0);
+    // Settled: every project bound, with its team's key and its one entry at the declared role.
+    await run();
+    await run();
+    const state = await rows(
+      app,
+      `SELECT count(*) FILTER (WHERE p.slug IS DISTINCT FROM t.project_key)::int AS wrong_slug,
+              count(*) FILTER (WHERE pt.role IS DISTINCT FROM 'editor')::int AS bad_entries,
+              count(*)::int AS bound
+         FROM projects p
+         JOIN workspace_teams t ON t.hub_team_id = p.hub_team_id AND t.workspace_id = p.workspace_id
+         LEFT JOIN project_teams pt ON pt.project_id = p.id AND pt.team_id = t.id
+        WHERE p.workspace_id = $1`,
+      [ws]
+    );
+    expect(state).toEqual([{ wrong_slug: 0, bad_entries: 0, bound: K }]);
+  }, 240_000);
+
+  it('a run that loses a deadlock to a writer holding project rows in another order reads again once: it does not throw and its report carries what it then wrote', async () => {
+    const { app, ws } = await world(52, {}, [projectTeam(520, 'one'), projectTeam(521, 'two')]);
+    const ids = [await insertProject(app, ws, 'one'), await insertProject(app, ws, 'two')].sort();
+    const [lo, hi] = ids as [string, string];
+    const warned: Array<{ readsAgain?: boolean }> = [];
+    const logger = {
+      warn: (o: { readsAgain?: boolean }) => warned.push(o),
+      error() {},
+      info() {},
+      debug() {}
+    };
+    const run = () =>
+      bindWorkspaceProjects(
+        app.db.db,
+        ws,
+        { role: 'editor', createOnDemand: false },
+        { logger: logger as never }
+      );
+    await run();
+    // Both entries lowered behind the routes: the next run wants to put both back, in id order.
+    await rows(app, `UPDATE project_teams SET role = 'viewer'`);
+    // A writer that is not the binding takes the rows the other way round: the higher id first.
+    const other = await app.db.pool.connect();
+    await other.query('BEGIN');
+    // The other writer looks for a deadlock late, so the one Postgres ends is the run.
+    await other.query(`SET LOCAL deadlock_timeout = '30s'`);
+    await other.query(`SELECT id FROM projects WHERE id = $1 FOR UPDATE`, [hi]);
+    const waiting = run();
+    for (let i = 0; i < 200; i++) {
+      const [w] = await rows(
+        app,
+        `SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`
+      );
+      if (w.n > 0) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    // Now each waits on the other: Postgres ends one of the two.
+    const lost = await other
+      .query(`UPDATE projects SET updated_at = now() WHERE id = $1`, [lo])
+      .then(() => 'the run')
+      .catch(() => 'the other writer');
+    await other.query('ROLLBACK');
+    other.release();
+    const report = await waiting;
+    expect(lost).toBe('the run');
+    // The run lost its step once, said so, read again and wrote both entries: nothing is left to a next run.
+    expect(warned).toMatchObject([{ step: 'entry', readsAgain: true }]);
+    expect(report.entries).toBe(2);
+    for (const id of [lo, hi]) expect(await entries(app, id)).toMatchObject([{ role: 'editor' }]);
+    expect(await run()).toMatchObject({ entries: 0 });
+  });
+
+  it('a guard that keeps throwing is said as an error once for a project, not at every run', async () => {
+    const { app, ws } = await world(53, {}, [projectTeam(530, 'loud')]);
+    const id = await insertProject(app, ws, 'loud');
+    const said: unknown[] = [];
+    const logger = { error: (...args: unknown[]) => said.push(args), warn() {}, info() {}, debug() {} };
+    const binding = {
+      role: 'editor' as const,
+      createOnDemand: false,
+      guard: () => {
+        throw new Error('the tool’s own registry is down');
+      }
+    };
+    for (let i = 0; i < 4; i++) {
+      const report = await bindWorkspaceProjects(app.db.db, ws, binding, { logger: logger as never });
+      expect(report.refused).toEqual([
+        { projectId: id, slug: 'loud', hubTeamId: team(530), error: 'the tool’s own registry is down' }
+      ]);
+    }
+    expect(said).toHaveLength(1);
+    expect(await projectRow(app, id)).toMatchObject({ hub_team_id: null });
   });
 
   it('in a booted tool, core.projects.bind and core.projects.release are on record as the tool’s', async () => {

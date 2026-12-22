@@ -392,6 +392,25 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
   }
 
   /**
+   * 409 `slug_taken`, naming the project that holds the slug when the caller
+   * reads that project (`details.heldBy`): an owner who gives a released
+   * project its slug back, on a tool that creates on demand, learns which
+   * project took the name meanwhile. A holder the caller cannot read stays
+   * unnamed, as it is everywhere else.
+   */
+  async function slugTaken(principal: Principal, slug: string | null | undefined) {
+    const holder = typeof slug === 'string' ? await readProjectByRef(db, principal, slug) : null;
+    if (!holder) return SLUG_TAKEN;
+    return {
+      error: {
+        code: SLUG_TAKEN.error.code,
+        message: `${SLUG_TAKEN.error.message}: "${holder.name}"`,
+        details: { heldBy: { id: holder.id, name: holder.name } }
+      }
+    };
+  }
+
+  /**
    * The gate of every mutation, in its fixed order: 404, then 403, then 409.
    * Returns the project as the caller reads it, or the response to send.
    */
@@ -490,7 +509,7 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
     try {
       created = await createProject(principal, body, bindings);
     } catch (cause) {
-      if (isSlugTaken(cause)) return c.json(SLUG_TAKEN, 409);
+      if (isSlugTaken(cause)) return c.json(await slugTaken(principal, body.slug), 409);
       throw cause;
     }
     await recordBindings(principal, bindings, 'slug_write');
@@ -657,7 +676,7 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
         return rows;
       });
     } catch (cause) {
-      if (isSlugTaken(cause)) return c.json(SLUG_TAKEN, 409);
+      if (isSlugTaken(cause)) return c.json(await slugTaken(principal, patch.slug), 409);
       throw cause;
     }
     await recordBindings(principal, bindings, 'slug_write');

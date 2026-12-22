@@ -34,7 +34,9 @@ import type { Logger } from '../logger.js';
  *    (`releaseProjectBinding`): an owner or an admin of the workspace takes
  *    the project back from its team. The managed entry is dropped, the
  *    binding undone AND the slug cleared, in one transaction, so no later run
- *    binds the project again; giving it the slug again binds it again.
+ *    binds the project again; giving it the slug again binds it again,
+ *    unless another project took the name meanwhile (a tool that creates on
+ *    demand makes one at the next `ensure` of that slug).
  *
  * It runs from the reconciler, right after a pass mirrored the teams, and at
  * the moment a project receives or changes its slug. Every statement is
@@ -195,13 +197,23 @@ export function isEmptyBindingReport(report: ProjectBindingReport): boolean {
   );
 }
 
-/** A Postgres unique violation, down drizzle's `cause` chain. */
-function isUniqueViolation(e: unknown): boolean {
+/** A Postgres error of this code, down drizzle's `cause` chain. */
+function hasPgCode(e: unknown, code: string): boolean {
   for (let cur: unknown = e, depth = 0; cur instanceof Error && depth < 10; cur = cur.cause, depth++) {
-    if ((cur as { code?: unknown }).code === '23505') return true;
+    if ((cur as { code?: unknown }).code === code) return true;
   }
   return false;
 }
+/** A unique violation: another run wrote the same fact a moment ago. */
+const isUniqueViolation = (e: unknown): boolean => hasPgCode(e, '23505');
+/**
+ * This statement lost a deadlock to another writer of the same rows. Every
+ * step here takes its project rows in id order, so two runs never wait on
+ * each other in a ring; what is left is a writer outside this file holding
+ * rows in another order. Postgres undid the step's own transaction and
+ * nothing else: the step is skipped and the next run settles it.
+ */
+const isDeadlock = (e: unknown): boolean => hasPgCode(e, '40P01');
 
 /**
  * Everything in the workspace that is not as the binding wants it, in ONE
@@ -273,18 +285,29 @@ export async function bindWorkspaceProjects(
   const conflictIds = new Set<string>();
   // A row unbound in one round may be a candidate in the next (its team was
   // retired and made again under the same key): the loop reads again after a
-  // round that changed something, three times at most.
-  for (let round = 0; round < 3; round++) {
+  // round that changed something, three times at most. A round that lost a
+  // deadlock to another writer is read again too, ONCE for the run: the other
+  // writer has finished by then, and what the run did before and after is in
+  // its report all the same.
+  let rounds = 3;
+  let readAgain = false;
+  for (let round = 0; round < rounds; round++) {
     const actionable = await readDrift(conn, workspaceId, binding.role, opts.projectId);
     if (actionable.length === 0) break;
     let changed = false;
+    let lost = false as boolean;
+    const skipped = (step: string, cause: unknown) => {
+      lost = true;
+      saySkipped(opts.logger, workspaceId, step, cause, !readAgain);
+    };
 
     // 1. Unbind: the team is gone, or is no longer a project team.
     for (const row of actionable) {
       if (row.bound_hub_team_id === null) continue;
       if (row.bound_team_id !== null && row.bound_kind === 'project') continue;
-      const done = await (conn as Db).transaction(async (tx) => {
-        const updated = await tx.execute(sql`
+      const done = await settled('unbind', skipped, () =>
+        (conn as Db).transaction(async (tx) => {
+          const updated = await tx.execute(sql`
           UPDATE projects SET hub_team_id = NULL, updated_at = now()
            WHERE id = ${row.project_id}
              AND hub_team_id = ${row.bound_hub_team_id}
@@ -296,16 +319,17 @@ export async function bindWorkspaceProjects(
              )
           RETURNING id
         `);
-        if (updated.rows.length === 0) return false;
-        if (row.bound_team_id !== null) {
-          // The team is still mirrored, as an ordinary one: the entry was the
-          // binding's, and goes with it. (A team that is gone took it by cascade.)
-          await tx.execute(
-            sql`DELETE FROM project_teams WHERE project_id = ${row.project_id} AND team_id = ${row.bound_team_id}`
-          );
-        }
-        return true;
-      });
+          if (updated.rows.length === 0) return false;
+          if (row.bound_team_id !== null) {
+            // The team is still mirrored, as an ordinary one: the entry was the
+            // binding's, and goes with it. (A team that is gone took it by cascade.)
+            await tx.execute(
+              sql`DELETE FROM project_teams WHERE project_id = ${row.project_id} AND team_id = ${row.bound_team_id}`
+            );
+          }
+          return true;
+        })
+      );
       if (done) {
         report.unbound.push({ projectId: row.project_id, hubTeamId: row.bound_hub_team_id });
         changed = true;
@@ -378,6 +402,14 @@ export async function bindWorkspaceProjects(
         // the next run reads again.
         try {
           await (conn as Db).transaction(async (tx) => {
+            // Every moving row is taken first, in id order: the order every
+            // step of every run takes project rows in.
+            await tx
+              .select({ id: projects.id })
+              .from(projects)
+              .where(inArray(projects.id, [...movable.keys()]))
+              .orderBy(projects.id)
+              .for('update');
             for (const row of movable.values()) {
               await tx.execute(
                 sql`UPDATE projects SET slug = NULL WHERE id = ${row.project_id} AND hub_team_id = ${row.bound_hub_team_id}`
@@ -393,8 +425,12 @@ export async function bindWorkspaceProjects(
           }
           changed = true;
         } catch (cause) {
-          if (!(cause instanceof MoveUndone) && !isUniqueViolation(cause)) throw cause;
-          for (const row of movable.values()) conflictIds.add(row.project_id);
+          if (!(cause instanceof MoveUndone) && !isUniqueViolation(cause) && !isDeadlock(cause)) throw cause;
+          // A name taken since the read is judged once per run. A lost
+          // deadlock is not a judgment: the move is tried again if the run
+          // reads again.
+          if (isDeadlock(cause)) skipped('follow', cause);
+          else for (const row of movable.values()) conflictIds.add(row.project_id);
         }
       }
     }
@@ -466,8 +502,10 @@ export async function bindWorkspaceProjects(
         }
       } catch (cause) {
         // Another run bound this team to its project a moment ago (the unique
-        // index on `hub_team_id`): the state is the one wanted.
-        if (!isUniqueViolation(cause)) throw cause;
+        // index on `hub_team_id`): the state is the one wanted. Or the step
+        // lost a deadlock: the next run asks again.
+        if (!isUniqueViolation(cause) && !isDeadlock(cause)) throw cause;
+        if (isDeadlock(cause)) skipped('bind', cause);
       }
     }
 
@@ -476,13 +514,18 @@ export async function bindWorkspaceProjects(
     // role changed), in one statement. Each project row is locked for the
     // statement (`FOR SHARE`): an unbind running at the same moment either
     // waits and then drops the entry written here, or finished first and the
-    // project is no longer read as bound.
+    // project is no longer read as bound. The rows are taken in id order,
+    // like every other step, and the statement runs in a transaction of its
+    // own, so losing a deadlock to a writer outside this file costs this
+    // step and nothing of the caller's.
     const needsEntry = actionable.some(
       (row) => row.bound_team_id !== null && row.bound_kind === 'project' && row.entry_role !== binding.role
     );
     if (needsEntry) {
       const only = opts.projectId ? sql`AND p.id = ${opts.projectId}` : sql``;
-      const written = await conn.execute(sql`
+      const written = await settled('entry', skipped, () =>
+        (conn as Db).transaction((tx) =>
+          tx.execute(sql`
         INSERT INTO project_teams (project_id, team_id, role)
         SELECT p.id, t.id, ${binding.role}
           FROM projects p
@@ -492,13 +535,22 @@ export async function bindWorkspaceProjects(
          WHERE p.workspace_id = ${workspaceId}
            AND p.hub_team_id IS NOT NULL
            ${only}
+         ORDER BY p.id
            FOR SHARE OF p
         ON CONFLICT (project_id, team_id) DO UPDATE SET role = excluded.role
           WHERE project_teams.role <> excluded.role
         RETURNING id
-      `);
-      report.entries += written.rows.length;
-      if (written.rows.length > 0) changed = true;
+      `)
+        )
+      );
+      const count = written ? written.rows.length : 0;
+      report.entries += count;
+      if (count > 0) changed = true;
+    }
+    if (lost && !readAgain) {
+      readAgain = true;
+      rounds++;
+      continue;
     }
     if (!changed) break;
   }
@@ -513,7 +565,10 @@ export async function bindWorkspaceProjects(
  * binds: a released project that kept its team's key would be bound again by
  * the next run. The project and everything in it stay, and so does every
  * entry a person holds on it; the team's people keep only what they hold in
- * their own name. Giving the project the slug again binds it again.
+ * their own name. Giving the project the slug again binds it again, as
+ * long as no other project took the name: the team is free once released,
+ * and on a tool that creates on demand the next `ensure` of that slug makes
+ * a new, empty project for it.
  *
  * null = nothing to release: no such project in this workspace, or it is
  * bound to no team. Who may ask is the caller's to decide (the route: an
@@ -567,7 +622,37 @@ export async function releaseProjectBinding(
 /** Thrown inside the follow's transaction to undo a move whose name was taken since the read. */
 class MoveUndone extends Error {}
 
-/** The conflicts already said in this process, so one that lasts is logged once and not at every pass. */
+function saySkipped(
+  logger: Logger | undefined,
+  workspaceId: string,
+  step: string,
+  err: unknown,
+  readsAgain: boolean
+): void {
+  logger?.warn(
+    { err, workspaceId, step, readsAgain },
+    readsAgain
+      ? 'project binding: a step lost a deadlock to another writer; this run reads again once'
+      : 'project binding: a step lost a deadlock to another writer a second time and was skipped; the next run settles it'
+  );
+}
+
+/** Run one step's transaction; a lost deadlock is handed to `skipped` and answered as null, anything else is thrown. */
+async function settled<T>(
+  step: string,
+  skipped: (step: string, cause: unknown) => void,
+  run: () => Promise<T>
+): Promise<T | null> {
+  try {
+    return await run();
+  } catch (cause) {
+    if (!isDeadlock(cause)) throw cause;
+    skipped(step, cause);
+    return null;
+  }
+}
+
+/** What was already said in this process (a conflict, a guard that throws), so one that lasts is logged once and not at every pass. */
 const saidConflicts = new Set<string>();
 function firstTimeSaid(key: string): boolean {
   if (saidConflicts.has(key)) return false;
@@ -594,10 +679,14 @@ async function askGuard(
   try {
     return (await (conn as Db).transaction(async (tx) => guard(candidate, tx))) === true;
   } catch (err) {
-    logger?.error(
-      { err, workspaceId: candidate.workspaceId, projectId: candidate.projectId, slug: candidate.slug },
-      'project binding: the tool’s guard threw, so this project is not bound in this run; the others go on'
-    );
+    // Said once per process for one project: a guard that fails keeps failing
+    // at every pass of every person, and the report carries it each time.
+    if (firstTimeSaid(`guard:${candidate.projectId}`)) {
+      logger?.error(
+        { err, workspaceId: candidate.workspaceId, projectId: candidate.projectId, slug: candidate.slug },
+        'project binding: the tool’s guard threw, so this project is not bound; it is asked again at every run, and this is said once'
+      );
+    }
     return { error: err instanceof Error ? err.message : String(err) };
   }
 }

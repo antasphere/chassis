@@ -133,8 +133,13 @@ export function explainProjectRefusal(e: PlatformApiError, what: ProjectLookup):
       return what === 'project-team'
         ? 'That team is not a member of this project.'
         : 'No team of this workspace matches — check the slug or id.';
-    case 'slug_taken':
-      return 'Another project of this workspace already has that slug.';
+    case 'slug_taken': {
+      // The server names the holder when the caller reads it.
+      const held = (e.details as { heldBy?: { id?: unknown; name?: unknown } } | undefined)?.heldBy;
+      return typeof held?.id === 'string' && typeof held.name === 'string'
+        ? `Another project of this workspace already has that slug: "${held.name}" (${held.id}).`
+        : 'Another project of this workspace already has that slug.';
+    }
     case 'slug_restricted':
       return 'In a workspace the Antasphere account site manages, only an owner or an admin gives a project its slug. To get the project of a team you are in, run `projects ensure <slug>`.';
     case 'managed_by_hub': {
@@ -201,7 +206,6 @@ export async function resolveProject(client: ChassisClient<string>, ref: string)
   return explained('project', () => client.resolveProject(ref));
 }
 
-/** One project, as the human sees it. */
 /**
  * The entry of a bound project's own team in its members list (`managed`),
  * read page after page; null when the list holds none.
@@ -220,6 +224,7 @@ async function ownTeamOf(
   }
 }
 
+/** One project, as the human sees it. */
 function projectLines(p: Project): string {
   const metadataKeys = Object.keys(p.metadata);
   return (
@@ -465,7 +470,7 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
           ? `its team "${team.name}" (${team.membersCount} ${team.membersCount === 1 ? 'member' : 'members'}, ${team.role})`
           : 'its team';
         throw new CliUsageError(
-          `Releasing "${project.name}" takes ${who} off the project and clears its slug${project.slug ? ` "${project.slug}"` : ''}: the people of that team keep only the access they hold in their own name. The project and its content stay. Rerun with --yes to release it.`
+          `Releasing "${project.name}" takes ${who} off the project and clears its slug${project.slug ? ` "${project.slug}"` : ''}: the people of that team keep only the access they hold in their own name. The project and its content stay. On a tool that creates projects on demand, the slug may be taken by a new project the next time a person of that team asks for it. Rerun with --yes to release it.`
         );
       }
       const result = await explained('project', () => ctx.client.releaseProject(ref));
@@ -474,7 +479,7 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
       const from = released.team ? `its team "${released.team.name}"` : 'its team';
       const held = released.role ? `, which held ${released.role}` : '';
       const again = released.slug
-        ? ` Give it the slug again to bind it again: \`projects update ${project.id} --slug ${released.slug}\`.`
+        ? ` To bind it again, give it the slug again (\`projects update ${project.id} --slug ${released.slug}\`); a tool that creates projects on demand may give that slug to a new project first, at the next \`projects ensure ${released.slug}\`.`
         : '';
       io.out.write(
         `Released "${project.name}" from ${from}${held}. It has no slug and is bound to no team.${again}\n`
