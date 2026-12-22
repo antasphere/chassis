@@ -19,7 +19,8 @@ on the project in your tool, and nobody writes that grant in the tool.
 Every team the hub serves may carry two fields: `kind` (`team` or `project`) and `projectKey` (the
 project's key, for a project's team). The chassis reads them in one place (`parseTeams`) and keeps
 them on the mirrored team (`workspace_teams.kind`, `.project_key`). The teams routes answer them
-(`kind`, `projectKey` on every team).
+(`kind`, `projectKey` on every team). A hub serves the two fields from its contract 0.24.1 on
+(`@antasphere/contract`).
 
 - **A hub that sends no `kind`** (an older hub, or a hub rolled back) changes nothing: the stored kind
   stays, no project is bound, no project is unbound. The chassis runs against it as 2.2 did.
