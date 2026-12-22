@@ -22,6 +22,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import AdmZip from 'adm-zip';
+import { sql } from 'drizzle-orm';
 import { createDatabase, createTestApp, readJson, startPostgres, type TestApp, host } from './helpers.js';
 import { FakeHub, type FakeHubTeam, type HubUserFixture } from '@antasphere/chassis-server/testing';
 import {
@@ -887,5 +888,103 @@ describe('an owner releases one bound project', () => {
     const none = createToolProjects({ db: app.db.db, binding: null, logger: quiet });
     expect(await none.release(ws, { projectId: id })).toBeNull();
     expect(await projectRow(app, id)).toMatchObject({ hub_team_id: team(460) });
+  });
+});
+
+describe('what the second round of the verifier found no test for', () => {
+  it('a guard whose own query fails inside a slug write costs the binding, never the write', async () => {
+    let asked = 0;
+    const { app, asOlga } = await world(
+      47,
+      {
+        guard: async (_candidate: unknown, ctx: { db: { execute: (q: unknown) => Promise<unknown> } }) => {
+          // A failed statement, not a thrown JavaScript error: without a transaction of the guard's
+          // own it would abort the request's transaction, and the project with it.
+          asked++;
+          await ctx.db.execute(sql`SELECT 1 / 0`);
+          return true;
+        }
+      },
+      [projectTeam(470, 'div')]
+    );
+    const created = await asOlga('/projects', 'POST', { name: 'Div', slug: 'div' });
+    expect(created.status).toBe(201);
+    expect(created.body).toMatchObject({ slug: 'div', hubTeamId: null });
+    const blank = (await asOlga('/projects', 'POST', { name: 'Blank' })).body;
+    expect(await rows(app, `UPDATE workspace_teams SET project_key = 'div-two' RETURNING id`)).toHaveLength(
+      1
+    );
+    const patched = await asOlga(`/projects/${blank.id}`, 'PATCH', { slug: 'div-two' });
+    expect(patched.status).toBe(200);
+    expect(patched.body).toMatchObject({ slug: 'div-two', hubTeamId: null });
+    expect(asked).toBe(2);
+  });
+
+  it('a name that is held is reported as a conflict at every run and logged once', async () => {
+    const { app, ws, asOlga } = await world(48, {}, [projectTeam(480, 'held-a')]);
+    const a = (await asOlga('/projects', 'POST', { name: 'A', slug: 'held-a' })).body;
+    await asOlga('/projects', 'POST', { name: 'B', slug: 'held-b' });
+    expect(a).toMatchObject({ hubTeamId: team(480) });
+    // The team's key becomes the other project's slug, with no pass in between.
+    await rows(app, `UPDATE workspace_teams SET project_key = 'held-b' WHERE hub_team_id = $1`, [team(480)]);
+    const warned: unknown[] = [];
+    const logger = { warn: (...args: unknown[]) => warned.push(args), info() {}, error() {}, debug() {} };
+    for (let i = 0; i < 3; i++) {
+      const report = await bindWorkspaceProjects(
+        app.db.db,
+        ws,
+        { role: 'editor', createOnDemand: false },
+        { logger: logger as never }
+      );
+      expect(report.conflicts).toEqual([{ projectId: a.id, slug: 'held-a', key: 'held-b' }]);
+      expect(report.renamed).toEqual([]);
+    }
+    expect(warned).toHaveLength(1);
+    expect(await projectRow(app, a.id)).toMatchObject({ slug: 'held-a', hub_team_id: team(480) });
+  });
+
+  it('two people who miss at the same moment cost the organization one read of its teams, not two', async () => {
+    const { app, O, ws, asOlga } = await world(49, { createOnDemand: true }, []);
+    const ada = person('w49-ada', O, 'admin');
+    seat(ada, []);
+    ada.cookie = await sso.ssoLogin(app, hub, ada.fixture);
+    const asAda = call(app, ada, ws);
+    await asOlga('/projects');
+    await asAda('/projects');
+    const reads = () => hub.teamsRequests.filter((r) => r.orgId === O).length;
+    // Past the floor since the list was last read: the first miss reads it, the second finds it fresh.
+    clock += DIALS.orgTeamsEnsureFloorMs + 50;
+    const before = reads();
+    expect((await asOlga('/projects/ensure', 'POST', { slug: 'nope-one' })).status).toBe(404);
+    expect(reads() - before).toBe(1);
+    expect((await asAda('/projects/ensure', 'POST', { slug: 'nope-two' })).status).toBe(404);
+    expect(reads() - before).toBe(1);
+  });
+
+  it('in a booted tool, core.projects.bind and core.projects.release are on record as the tool’s', async () => {
+    const { app, ws } = await world(50, {}, [projectTeam(500, 'booted')]);
+    const id = await insertProject(app, ws, 'booted');
+    const core = (app.tool as unknown as { projects: ReturnType<typeof createToolProjects> }).projects;
+    const report = await core.bind(ws, { projectId: id });
+    expect(report.bound).toHaveLength(1);
+    const bound = await settledBindAudits(app, id, 1);
+    expect(bound).toHaveLength(1);
+    expect(bound[0]).toMatchObject({ actor_via: 'system', metadata: { reason: 'tool', slug: 'booted' } });
+
+    expect(await core.release(ws, { projectId: id, userId: 'u-of-the-tool' })).toMatchObject({
+      slug: 'booted'
+    });
+    const released = await rows(
+      app,
+      `SELECT actor_via, actor_user_id, metadata FROM audit_log
+        WHERE action = 'project.team_release' AND resource_id = $1`,
+      [id]
+    );
+    expect(released).toHaveLength(1);
+    expect(released[0]).toMatchObject({
+      actor_via: 'system',
+      actor_user_id: null,
+      metadata: { reason: 'tool', byUserId: 'u-of-the-tool', hubTeamId: team(500), role: 'editor' }
+    });
   });
 });

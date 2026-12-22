@@ -108,7 +108,7 @@ export const minimalTool: ToolDefinition<NoEnv, ThingsDomain> = {
     }),
     contractRoutes: defineChassisRoutes(contract, THINGS_IDENTITY, THINGS_ROUTES_COPY)
   },
-  services: (core) => ({ siblings: core.siblings, hub: core.hub }),
+  services: (core) => ({ siblings: core.siblings, hub: core.hub, projects: core.projects }),
   // The sibling call (PRDCT-4393): the suite boots a second instance of this
   // tool as the sibling the fake hub lists under `twin`, and acts on it as
   // the person through `POST /things/sibling`.
