@@ -111,7 +111,7 @@ export function projectErrorHints(toolPrefix: string): ErrorHints {
     managed_by_hub:
       'This belongs to the project’s own team on the Antasphere account site and is not changed ' +
       'here: the team’s entry on the project and its role are kept by the server, and the project’s ' +
-      'slug follows the team’s name. A person changes it on the Antasphere account site (the answer ' +
+      'slug follows the team’s project key. A person changes it on the Antasphere account site (the answer ' +
       'carries the address when the server knows it).',
     guest_target:
       'This person is an external guest invited to one item: their account is not this organization’s ' +
@@ -143,7 +143,7 @@ const SLUG_AND_TEAM =
   '`slug` is the short name the project is called by (null when it has none). `hubTeamId` is set ' +
   'when the project is bound to its own team on the Antasphere account site: the people seated in ' +
   'that team there hold a role on the project here with nothing to add, and the slug then follows ' +
-  'the team’s name.';
+  'the team’s `projectKey`. It is null on a project bound to no team.';
 
 const teamIdInput = z
   .uuid()

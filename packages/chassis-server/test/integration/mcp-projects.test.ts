@@ -225,6 +225,13 @@ describe('the project and team tools are served under the host prefix', () => {
     // The team tools are reads only: shaping a team is a person's act.
     expect(byName.get(TOOL.listTeams)!.description).toContain('never through these tools');
     expect(byName.get(TOOL.addMember)!.inputSchema?.properties?.teamId).toBeDefined();
+    // A description is read on every tool, a tool that binds nothing included
+    // (`projectTeams: false`): it says what a bound project looks like, and
+    // never that the project of a slug IS bound.
+    expect(byName.get(TOOL.listTeams)!.description).toContain('a project here that is bound to such a team');
+    for (const tool of tools) {
+      expect(tool.description, `${tool.name} promises a binding`).not.toMatch(/is bound to it by the server/);
+    }
     // Archiving is a reversible switch (the same tool brings the project
     // back), so it carries no destructive flag: a host that gates
     // destructive tools must not block the restore.
