@@ -41,6 +41,7 @@ import type {
   Project,
   ProjectCreate,
   ProjectEnsureResult,
+  ProjectReleaseResult,
   ProjectMember,
   ProjectMemberAdd,
   ProjectMembersList,
@@ -578,6 +579,17 @@ export class ChassisClient<TScope extends string> {
 
   unarchiveProject(id: string): Promise<Project> {
     return this.request('POST', `/projects/${encodeURIComponent(id)}/unarchive`);
+  }
+
+  /**
+   * Release a bound project from its project team (workspace owner or admin;
+   * `id` is the project's id or its slug). The team's entry is dropped and the
+   * slug cleared, so nothing binds the project again until it is given the
+   * slug again; the project and its content stay. 409 `project_not_bound` on
+   * a project bound to no team.
+   */
+  releaseProject(id: string): Promise<ProjectReleaseResult> {
+    return this.request('POST', `/projects/${encodeURIComponent(id)}/release`);
   }
 
   projectMembers(id: string, params: ListParams = {}): Promise<ProjectMembersList> {

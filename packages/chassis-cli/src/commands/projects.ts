@@ -123,6 +123,8 @@ export function explainProjectRefusal(e: PlatformApiError, what: ProjectLookup):
       return 'This project is archived and read-only. Unarchive it first to change it.';
     case 'project_not_archived':
       return 'This project is not archived, so there is nothing to unarchive.';
+    case 'project_not_bound':
+      return 'This project is bound to no team, so there is nothing to release.';
     case 'already_member':
       return what === 'workspace-team'
         ? 'That team is already a member of this project. Change its role with `members role --team` instead.'
@@ -200,6 +202,24 @@ export async function resolveProject(client: ChassisClient<string>, ref: string)
 }
 
 /** One project, as the human sees it. */
+/**
+ * The entry of a bound project's own team in its members list (`managed`),
+ * read page after page; null when the list holds none.
+ */
+async function ownTeamOf(
+  client: ChassisClient<string>,
+  projectId: string
+): Promise<{ name: string; membersCount: number; role: ProjectRole } | null> {
+  for (let cursor: string | undefined; ;) {
+    const page = await client.projectMembers(projectId, { limit: 100, ...(cursor ? { cursor } : {}) });
+    for (const m of page.members) {
+      if (m.kind === 'team' && m.managed) return { name: m.name, membersCount: m.membersCount, role: m.role };
+    }
+    if (!page.nextCursor) return null;
+    cursor = page.nextCursor;
+  }
+}
+
 function projectLines(p: Project): string {
   const metadataKeys = Object.keys(p.metadata);
   return (
@@ -420,6 +440,45 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
       const project = await explained('project', () => ctx.client.unarchiveProject(id));
       if (ctx.json) return printJson(io, project);
       io.out.write(`Unarchived "${project.name}". It is writable again.\n`);
+    });
+
+  // ── projects release ──────────────────────────────────────────────────────
+  // The exit from a binding for one project. Without --yes nothing is
+  // changed: the command reads the project and its own team, and says which
+  // team loses its way in, so the person confirms a name and not an id.
+  projects
+    .command('release <project>')
+    .description(
+      'Release a bound project from its team on the Antasphere account site: the team loses its way in, the project loses its slug and stays (workspace owner or admin)'
+    )
+    .option('--yes', 'confirm the release', false)
+    .action(async (ref: string, opts: { yes: boolean }, cmd: Command) => {
+      const ctx = resolveContext(cmd, io);
+      await requireApiKey(ctx);
+      if (!opts.yes) {
+        const project = await explained('project', () => ctx.client.project(ref));
+        if (project.hubTeamId === null) {
+          throw new CliUsageError(`"${project.name}" is bound to no team, so there is nothing to release.`);
+        }
+        const team = await explained('project', () => ownTeamOf(ctx.client, project.id));
+        const who = team
+          ? `its team "${team.name}" (${team.membersCount} ${team.membersCount === 1 ? 'member' : 'members'}, ${team.role})`
+          : 'its team';
+        throw new CliUsageError(
+          `Releasing "${project.name}" takes ${who} off the project and clears its slug${project.slug ? ` "${project.slug}"` : ''}: the people of that team keep only the access they hold in their own name. The project and its content stay. Rerun with --yes to release it.`
+        );
+      }
+      const result = await explained('project', () => ctx.client.releaseProject(ref));
+      if (ctx.json) return printJson(io, result);
+      const { project, released } = result;
+      const from = released.team ? `its team "${released.team.name}"` : 'its team';
+      const held = released.role ? `, which held ${released.role}` : '';
+      const again = released.slug
+        ? ` Give it the slug again to bind it again: \`projects update ${project.id} --slug ${released.slug}\`.`
+        : '';
+      io.out.write(
+        `Released "${project.name}" from ${from}${held}. It has no slug and is bound to no team.${again}\n`
+      );
     });
 
   // ── projects members ──────────────────────────────────────────────────────

@@ -12,6 +12,7 @@ import {
   projectMemberRemoveRoute,
   projectMemberRoleRoute,
   projectMembersListRoute,
+  projectReleaseRoute,
   projectsListRoute,
   projectTeamRemoveRoute,
   projectTeamRoleRoute,
@@ -46,6 +47,8 @@ import {
 } from '../projects/access.js';
 import {
   bindWorkspaceProjects,
+  emptyBindingReport,
+  releaseProjectBinding,
   type ProjectBindingReason,
   type ProjectBindingRecorder,
   type ProjectBindingReport,
@@ -728,6 +731,55 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
     const project = (await readProject(db, principal, id))!;
     c.set('audit', { action: 'project.unarchive', resourceType: 'project', resourceId: id });
     return c.json(toWire(project), 200);
+  });
+
+  // ── Release ──────────────────────────────────────────────────────────────
+  // The exit from a binding for ONE project, where `projectTeams: false` is
+  // the exit for a whole tool: an owner or an admin of the workspace takes a
+  // bound project back from its team. The team's entry is dropped, the
+  // binding undone and the slug cleared in one transaction, so the next run
+  // of the binding finds nothing to bind; a slug given again binds again. An
+  // archived project is released like a live one: the act takes access away
+  // and writes nothing a project holds. The fixed order: 404 (a project the
+  // caller cannot read), 403 (a reader who is neither owner nor admin), 409
+  // `project_not_bound`.
+  api.openapi(projectReleaseRoute, async (c) => {
+    const principal = c.get('principal')!;
+    const { id: ref } = c.req.valid('param');
+    const project = await readProjectByRef(db, principal, ref);
+    if (!project) return c.json(notFound(), 404);
+    if (principal.role !== 'owner' && principal.role !== 'admin') {
+      return c.json(
+        err('forbidden', 'Only an owner or an admin of the workspace releases a project from its team'),
+        403
+      );
+    }
+    const released =
+      binding === null ? null : await releaseProjectBinding(db, principal.workspaceId, project.id);
+    if (released === null) {
+      return c.json(
+        err('project_not_bound', 'The project is bound to no team: there is nothing to release'),
+        409
+      );
+    }
+    await deps.recordBindings?.(
+      principal.workspaceId,
+      { ...emptyBindingReport(), released: [released] },
+      { reason: 'release', userId: principal.userId, principal }
+    );
+    const after = (await readProject(db, principal, project.id))!;
+    return c.json(
+      {
+        project: toWire(after),
+        released: {
+          hubTeamId: released.hubTeamId,
+          slug: released.slug,
+          team: released.team,
+          role: released.role
+        }
+      },
+      200
+    );
   });
 
   // ── Members ──────────────────────────────────────────────────────────────

@@ -66,6 +66,7 @@ const INVOKERS: Record<string, (c: Client) => Promise<unknown>> = {
   'PATCH /projects/{id}': (c) => c.updateProject(SAMPLE_ID, { name: 'P' }),
   'POST /projects/{id}/archive': (c) => c.archiveProject(SAMPLE_ID),
   'POST /projects/{id}/unarchive': (c) => c.unarchiveProject(SAMPLE_ID),
+  'POST /projects/{id}/release': (c) => c.releaseProject(SAMPLE_ID),
   'GET /projects/{id}/members': (c) => c.projectMembers(SAMPLE_ID),
   'POST /projects/{id}/members': (c) => c.addProjectMember(SAMPLE_ID, { email: 'a@b.co', role: 'viewer' }),
   'PATCH /projects/{id}/members/{userId}': (c) => c.setProjectMemberRole(SAMPLE_ID, SAMPLE_USER_ID, 'editor'),

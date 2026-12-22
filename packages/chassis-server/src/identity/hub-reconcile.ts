@@ -8,7 +8,7 @@ import { projectOrgMembership, projectOrgTeams, projectTeamSeats } from './hub-p
 import {
   bindWorkspaceProjects,
   isEmptyBindingReport,
-  type ProjectBindingReason,
+  type ProjectBindingRecorder,
   type ProjectBindingReport,
   type ProjectTeamsBinding
 } from '../projects/binding.js';
@@ -191,7 +191,7 @@ export class HubOrgReconciler {
     });
     this.projectBindings = new Counter({
       name: 'hub_project_bindings_total',
-      help: 'Projects bound to, unbound from, or renamed after their project team by the reconcile',
+      help: 'Projects bound to, unbound from, renamed after or released from their project team',
       labelNames: ['change'] as const,
       registers: []
     });
@@ -627,12 +627,14 @@ export class HubOrgReconciler {
    * `core.projects.bind`. One audit line per change, the system's own
    * (`principal: null`), with the reason and, for a request, the person whose
    * request it was. A binding that took over an entry written by hand says
-   * the role that entry had (`replacedRole`). Never throws.
+   * the role that entry had (`replacedRole`). A release, an owner's or a
+   * tool's, is recorded here too (`project.team_release`, with the team and
+   * the role its entry held). Never throws.
    */
   async recordBindings(
     workspaceId: string,
     report: ProjectBindingReport,
-    by: { reason: ProjectBindingReason; userId?: string | undefined }
+    by: Parameters<ProjectBindingRecorder>[2]
   ): Promise<void> {
     const binding = this.deps.projectTeams;
     if (!binding || isEmptyBindingReport(report)) return;
@@ -676,6 +678,24 @@ export class HubOrgReconciler {
           resourceType: 'project',
           resourceId: row.projectId,
           metadata: { reason: by.reason, from: row.from, to: row.to, ...who }
+        });
+      }
+      this.projectBindings.inc({ change: 'released' }, report.released?.length ?? 0);
+      for (const row of report.released ?? []) {
+        await this.deps.audit.write({
+          workspaceId,
+          principal: by.principal ?? null,
+          action: 'project.team_release',
+          resourceType: 'project',
+          resourceId: row.projectId,
+          metadata: {
+            reason: by.reason,
+            slug: row.slug,
+            hubTeamId: row.hubTeamId,
+            ...(row.team ? { teamId: row.team.id, teamSlug: row.team.slug, teamName: row.team.name } : {}),
+            role: row.role,
+            ...(by.principal ? {} : who)
+          }
         });
       }
     } catch (err) {

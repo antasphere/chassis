@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
-import type { ProjectRole } from '@antasphere/chassis-contract';
+import type { Principal, ProjectRole } from '@antasphere/chassis-contract';
 import { projects, type Db, type DbConn } from '@antasphere/chassis-db';
 import type { Logger } from '../logger.js';
 
@@ -30,6 +30,11 @@ import type { Logger } from '../logger.js';
  *  - **Unbind.** A bound project whose team is gone (or is no longer a
  *    project team) is unbound and its managed entry dropped. The project, its
  *    content and its slug stay.
+ *  - **Release.** The one exit a person has, for one project
+ *    (`releaseProjectBinding`): an owner or an admin of the workspace takes
+ *    the project back from its team. The managed entry is dropped, the
+ *    binding undone AND the slug cleared, in one transaction, so no later run
+ *    binds the project again; giving it the slug again binds it again.
  *
  * It runs from the reconciler, right after a pass mirrored the teams, and at
  * the moment a project receives or changes its slug. Every statement is
@@ -105,10 +110,32 @@ export interface ProjectBindingReport {
   conflicts: Array<{ projectId: string; slug: string | null; key: string }>;
   /** How many managed entries were written or had their role put back. */
   entries: number;
+  /**
+   * A project a person released from its team (`releaseProjectBinding`). Set
+   * by a release and by nothing else: a run of the binding never fills it.
+   */
+  released?: ProjectRelease[];
 }
 
-/** Who ran the binding: a pass of the reconciler, a slug written through the routes, `ensure`, or the tool's own code. */
-export type ProjectBindingReason = 'hub_reconcile' | 'slug_write' | 'ensure' | 'tool';
+/** What a release undid: the project, the team it was bound to, and what that team held. */
+export interface ProjectRelease {
+  projectId: string;
+  /** The slug the project carried, its team's key; the release cleared it. */
+  slug: string | null;
+  /** The hub id of the team the project was bound to. */
+  hubTeamId: string;
+  /** The team's mirror here, or null when the tool no longer holds one. */
+  team: { id: string; slug: string; name: string } | null;
+  /** The role the team's entry held, or null when the entry was missing. */
+  role: ProjectRole | null;
+}
+
+/**
+ * Who ran the binding: a pass of the reconciler, a slug written through the
+ * routes, `ensure`, the tool's own code, or an owner's release of one project
+ * through the route.
+ */
+export type ProjectBindingReason = 'hub_reconcile' | 'slug_write' | 'ensure' | 'tool' | 'release';
 
 /**
  * Audits and counts what one run changed (`HubOrgReconciler.recordBindings`).
@@ -118,7 +145,16 @@ export type ProjectBindingReason = 'hub_reconcile' | 'slug_write' | 'ensure' | '
 export type ProjectBindingRecorder = (
   workspaceId: string,
   report: ProjectBindingReport,
-  by: { reason: ProjectBindingReason; userId?: string | undefined }
+  by: {
+    reason: ProjectBindingReason;
+    userId?: string | undefined;
+    /**
+     * A release through the route is a person's own act, not a consequence
+     * of one: its audit line carries them as the actor. Every other line is
+     * the system's, with `byUserId` in its metadata.
+     */
+    principal?: Principal | undefined;
+  }
 ) => Promise<void>;
 
 export interface BindOptions {
@@ -139,7 +175,7 @@ interface DriftRow {
   cand_hub_team_id: string | null;
 }
 
-const emptyReport = (): ProjectBindingReport => ({
+export const emptyBindingReport = (): ProjectBindingReport => ({
   bound: [],
   unbound: [],
   renamed: [],
@@ -154,7 +190,8 @@ export function isEmptyBindingReport(report: ProjectBindingReport): boolean {
     report.bound.length === 0 &&
     report.unbound.length === 0 &&
     report.renamed.length === 0 &&
-    report.entries === 0
+    report.entries === 0 &&
+    (report.released?.length ?? 0) === 0
   );
 }
 
@@ -229,7 +266,7 @@ export async function bindWorkspaceProjects(
   binding: ProjectTeamsBinding,
   opts: BindOptions = {}
 ): Promise<ProjectBindingReport> {
-  const report = emptyReport();
+  const report = emptyBindingReport();
   // A candidate the guard refused and a slug that could not follow are judged
   // ONCE per run: the next run asks again, this one does not.
   const refusedIds = new Set<string>();
@@ -466,6 +503,65 @@ export async function bindWorkspaceProjects(
     if (!changed) break;
   }
   return report;
+}
+
+/**
+ * RELEASE one bound project from its team: the exit a person has, for one
+ * project, where `projectTeams: false` is the exit for a whole tool. In one
+ * transaction, holding the project's row: the managed entry is dropped, the
+ * binding undone and the slug cleared. The slug goes because it is what
+ * binds: a released project that kept its team's key would be bound again by
+ * the next run. The project and everything in it stay, and so does every
+ * entry a person holds on it; the team's people keep only what they hold in
+ * their own name. Giving the project the slug again binds it again.
+ *
+ * null = nothing to release: no such project in this workspace, or it is
+ * bound to no team. Who may ask is the caller's to decide (the route: an
+ * owner or an admin of the workspace); nothing is audited here, the caller
+ * hands the result to the recorder once its own write is committed.
+ *
+ * A run of the binding at the same moment leaves one state or the other,
+ * whole: every write of a run is conditional on the row it read (bound to
+ * this team, or unbound with this slug) and takes the project's row first,
+ * so it either finished before the release took the row, and the release
+ * undoes it, or it waits and then finds a project with no slug and no team.
+ */
+export async function releaseProjectBinding(
+  conn: DbConn,
+  workspaceId: string,
+  projectId: string
+): Promise<ProjectRelease | null> {
+  return (conn as Db).transaction(async (tx) => {
+    const held = await tx.execute(sql`
+      SELECT slug, hub_team_id FROM projects
+       WHERE id = ${projectId} AND workspace_id = ${workspaceId}
+         FOR UPDATE
+    `);
+    const [row] = held.rows as Array<{ slug: string | null; hub_team_id: string | null }>;
+    if (!row || row.hub_team_id === null) return null;
+    const mirrored = await tx.execute(sql`
+      SELECT id, slug, name FROM workspace_teams
+       WHERE hub_team_id = ${row.hub_team_id} AND workspace_id = ${workspaceId}
+    `);
+    const [team] = mirrored.rows as Array<{ id: string; slug: string; name: string }>;
+    let role: ProjectRole | null = null;
+    if (team) {
+      const dropped = await tx.execute(
+        sql`DELETE FROM project_teams WHERE project_id = ${projectId} AND team_id = ${team.id} RETURNING role`
+      );
+      role = (dropped.rows[0] as { role: ProjectRole } | undefined)?.role ?? null;
+    }
+    await tx.execute(
+      sql`UPDATE projects SET hub_team_id = NULL, slug = NULL, updated_at = now() WHERE id = ${projectId}`
+    );
+    return {
+      projectId,
+      slug: row.slug,
+      hubTeamId: row.hub_team_id,
+      team: team ? { id: team.id, slug: team.slug, name: team.name } : null,
+      role
+    };
+  });
 }
 
 /** Thrown inside the follow's transaction to undo a move whose name was taken since the read. */

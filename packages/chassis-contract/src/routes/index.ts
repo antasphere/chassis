@@ -76,6 +76,7 @@ import {
   projectCreateSchema,
   projectEnsureResultSchema,
   projectEnsureSchema,
+  projectReleaseResultSchema,
   projectMemberAddSchema,
   projectMemberParamsSchema,
   projectMemberRoleSchema,
@@ -559,6 +560,20 @@ export const projectArchiveRoute = createRoute({
     200: jsonBody(projectSchema, 'The archived project'),
     ...projectErrors,
     409: projectArchived409
+  }
+});
+
+export const projectReleaseRoute = createRoute({
+  method: 'post',
+  path: '/projects/{id}/release',
+  tags: ['projects'],
+  summary:
+    'Release a bound project from its project team (workspace owner or admin): the team’s entry is dropped and the slug cleared, the project stays',
+  request: { params: projectParamsSchema },
+  responses: {
+    200: jsonBody(projectReleaseResultSchema, 'The project, bound to no team, and what was undone'),
+    ...projectErrors,
+    409: jsonBody(apiErrorSchema, 'The project is bound to no team (project_not_bound)')
   }
 });
 

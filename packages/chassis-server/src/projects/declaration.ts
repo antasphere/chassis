@@ -4,9 +4,12 @@ import type { Db, DbConn } from '@antasphere/chassis-db';
 import type { Logger } from '../logger.js';
 import {
   bindWorkspaceProjects,
+  emptyBindingReport,
+  releaseProjectBinding,
   type ProjectBindingCandidate,
   type ProjectBindingRecorder,
   type ProjectBindingReport,
+  type ProjectRelease,
   type ProjectTeamsBinding
 } from './binding.js';
 import { projectIdByRef } from './ref.js';
@@ -111,6 +114,24 @@ export interface ToolProjects {
    * since an audit line written for a write you then roll back would stay.
    */
   bind(workspaceId: string, opts?: { projectId?: string; conn?: DbConn }): Promise<ProjectBindingReport>;
+  /**
+   * Release one bound project from its team, from the tool's own code (the
+   * chassis route `POST /projects/{id}/release` does it for an owner or an
+   * admin): for a tool whose own record is what proved the project's name,
+   * when that record is taken away. The team's entry is dropped, the binding
+   * undone and the project's slug cleared, so no later run binds it again;
+   * the project and its content stay. Returns what was undone, or null when
+   * there was nothing to release (no such project here, a project bound to
+   * no team, a tool that binds nothing). WHO may do it is yours to check
+   * before you call: this function asks nobody. It is audited
+   * (`project.team_release`) and counted at once, with `userId` as the
+   * person whose act it was when you pass one: with your own transaction as
+   * `conn`, make this its last statement, as for `bind`.
+   */
+  release(
+    workspaceId: string,
+    opts: { projectId: string; conn?: DbConn; userId?: string }
+  ): Promise<ProjectRelease | null>;
 }
 
 export function createToolProjects(deps: {
@@ -125,7 +146,7 @@ export function createToolProjects(deps: {
     idByRef: (workspaceId, ref, conn) => projectIdByRef(conn ?? deps.db, workspaceId, ref),
     bind: async (workspaceId, opts = {}) => {
       if (deps.binding === null) {
-        return { bound: [], unbound: [], renamed: [], refused: [], conflicts: [], entries: 0 };
+        return emptyBindingReport();
       }
       const report = await bindWorkspaceProjects(opts.conn ?? deps.db, workspaceId, deps.binding, {
         ...(opts.projectId ? { projectId: opts.projectId } : {}),
@@ -133,6 +154,17 @@ export function createToolProjects(deps: {
       });
       await deps.record?.(workspaceId, report, { reason: 'tool' });
       return report;
+    },
+    release: async (workspaceId, opts) => {
+      if (deps.binding === null) return null;
+      const released = await releaseProjectBinding(opts.conn ?? deps.db, workspaceId, opts.projectId);
+      if (released === null) return null;
+      await deps.record?.(
+        workspaceId,
+        { ...emptyBindingReport(), released: [released] },
+        { reason: 'tool', ...(opts.userId ? { userId: opts.userId } : {}) }
+      );
+      return released;
     }
   };
 }

@@ -14,6 +14,8 @@
  *  - an entry is never left behind an unbind;
  *  - the pieces a tool reads (`core.projects.bind`, the export, the event of
  *    a project made on demand, the bound on ensure's calls to the hub).
+ *  - one bound project has a way out: an owner or an admin releases it, and
+ *    a release meeting a run of the binding leaves one state or the other.
  *
  * `project-team-binding.test.ts` holds the rule itself.
  */
@@ -25,7 +27,8 @@ import { FakeHub, type FakeHubTeam, type HubUserFixture } from '@antasphere/chas
 import {
   bindWorkspaceProjects,
   createToolProjects,
-  ensureProject
+  ensureProject,
+  releaseProjectBinding
 } from '@antasphere/chassis-server/projects';
 import * as sso from './sso-helpers.js';
 
@@ -609,5 +612,280 @@ describe('what a tool reads', () => {
     );
     expect(outcome.kind).toBe('created');
     expect(seen).toEqual(['project.created']);
+  });
+});
+
+describe('an owner releases one bound project', () => {
+  const releaseAudits = (app: TestApp, projectId: string) =>
+    rows(
+      app,
+      `SELECT actor_via, actor_user_id, metadata FROM audit_log
+        WHERE action = 'project.team_release' AND resource_id = $1 ORDER BY created_at`,
+      [projectId]
+    );
+  /** Until another session waits on a lock: the request under test has reached the held row. */
+  async function untilSomeoneWaits(app: TestApp): Promise<void> {
+    for (let i = 0; i < 200; i++) {
+      const waiting = await rows(
+        app,
+        `SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`
+      );
+      if (waiting.length > 0) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('nobody ever waited on the held row');
+  }
+
+  it('the team’s entry and the slug go, the project and people’s own entries stay, no pass binds it again, and the slug given again binds again', async () => {
+    const { app, O, ws, olga, asOlga } = await world(40, {}, [projectTeam(400, 'rel')]);
+    const mia = person('w40-mia', O, 'member');
+    const max = person('w40-max', O, 'member');
+    const zoe = person('w40-zoe', O, 'member');
+    seat(mia, [projectTeam(400, 'rel')]);
+    seat(max, []);
+    seat(zoe, []);
+    for (const p of [mia, max, zoe]) p.cookie = await sso.ssoLogin(app, hub, p.fixture);
+    const asMia = call(app, mia, ws);
+    const asMax = call(app, max, ws);
+    const project = (await asOlga('/projects', 'POST', { name: 'Rel', slug: 'rel' })).body;
+    expect(project).toMatchObject({ hubTeamId: team(400) });
+    expect((await asMia('/projects/rel')).body).toMatchObject({ myRole: 'editor' });
+    // Max manages the project in his own name, and is neither owner nor admin of the workspace.
+    const added = await asOlga('/projects/rel/members', 'POST', {
+      email: max.fixture.email,
+      role: 'manager'
+    });
+    expect(added.status).toBe(201);
+
+    // Who may: 404 to who cannot read it, 403 to a reader who is neither owner nor admin.
+    expect((await call(app, zoe, ws)('/projects/rel/release', 'POST')).status).toBe(404);
+    for (const refused of [
+      await asMax('/projects/rel/release', 'POST'),
+      await asMia('/projects/rel/release', 'POST')
+    ]) {
+      expect([refused.status, refused.body.error.code]).toEqual([403, 'forbidden']);
+    }
+    expect(await projectRow(app, project.id)).toMatchObject({ slug: 'rel', hub_team_id: team(400) });
+    expect(await entries(app, project.id)).toEqual([{ role: 'editor', hub_team_id: team(400) }]);
+
+    const released = await asOlga('/projects/rel/release', 'POST');
+    expect(released.status).toBe(200);
+    expect(released.body.project).toMatchObject({ id: project.id, name: 'Rel', slug: null, hubTeamId: null });
+    expect(released.body.released).toEqual({
+      hubTeamId: team(400),
+      slug: 'rel',
+      team: { id: expect.any(String), slug: 'project-rel', name: 'Project rel' },
+      role: 'editor'
+    });
+    expect(await projectRow(app, project.id)).toMatchObject({ slug: null, hub_team_id: null });
+    expect(await entries(app, project.id)).toEqual([]);
+    // The seated person is out; the person with an entry of his own is not.
+    expect((await asMia(`/projects/${project.id}`)).status).toBe(404);
+    expect((await asMax(`/projects/${project.id}`)).body).toMatchObject({ myRole: 'manager' });
+
+    // No pass binds it again, the seated person's or the owner's.
+    await pass(app, mia);
+    await pass(app, olga);
+    expect(await projectRow(app, project.id)).toMatchObject({ slug: null, hub_team_id: null });
+    expect(await entries(app, project.id)).toEqual([]);
+    expect((await asMia(`/projects/${project.id}`)).status).toBe(404);
+
+    // On record, as the owner's own act, with the team and the role it held.
+    const [me] = await rows(app, `SELECT id FROM "user" WHERE email = $1`, [olga.fixture.email]);
+    const audits = await releaseAudits(app, project.id);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({
+      actor_user_id: me.id,
+      metadata: {
+        reason: 'release',
+        slug: 'rel',
+        hubTeamId: team(400),
+        teamSlug: 'project-rel',
+        role: 'editor'
+      }
+    });
+    expect(audits[0]!.actor_via).not.toBe('system');
+    const metrics = await (
+      await app.app.request('/metrics', { headers: { authorization: `Bearer ${METRICS_TOKEN}` } })
+    ).text();
+    expect(metrics).toMatch(/hub_project_bindings_total\{change="released"\} 1/);
+
+    // Nothing to release a second time, and it says which refusal this is.
+    const again = await asOlga(`/projects/${project.id}/release`, 'POST');
+    expect([again.status, again.body.error.code]).toEqual([409, 'project_not_bound']);
+    expect(await releaseAudits(app, project.id)).toHaveLength(1);
+
+    // The slug given again binds again.
+    const back = await asOlga(`/projects/${project.id}`, 'PATCH', { slug: 'rel' });
+    expect(back.body).toMatchObject({ slug: 'rel', hubTeamId: team(400) });
+    expect((await asMia('/projects/rel')).body).toMatchObject({ myRole: 'editor' });
+  });
+
+  it('an archived project is released like a live one, an admin may, and a tool that binds nothing has nothing to release', async () => {
+    const { app, O, ws, asOlga } = await world(41, {}, [projectTeam(410, 'shut')]);
+    const ada = person('w41-ada', O, 'admin');
+    seat(ada, []);
+    ada.cookie = await sso.ssoLogin(app, hub, ada.fixture);
+    const project = (await asOlga('/projects', 'POST', { name: 'Shut', slug: 'shut' })).body;
+    expect((await asOlga('/projects/shut/archive', 'POST')).status).toBe(200);
+    const released = await call(app, ada, ws)('/projects/shut/release', 'POST');
+    expect(released.status).toBe(200);
+    expect(released.body.project).toMatchObject({ slug: null, hubTeamId: null });
+    expect(released.body.project.archivedAt).not.toBeNull();
+    expect(await entries(app, project.id)).toEqual([]);
+
+    // A tool that binds nothing answers no project as bound, whatever its rows say.
+    const off = await world(42, false, [projectTeam(420, 'kept')]);
+    const id = await insertProject(off.app, off.ws, 'kept');
+    await off.asOlga('/me');
+    await rows(off.app, `UPDATE projects SET hub_team_id = $2 WHERE id = $1`, [id, team(420)]);
+    const none = await off.asOlga(`/projects/${id}/release`, 'POST');
+    expect([none.status, none.body.error.code]).toEqual([409, 'project_not_bound']);
+    expect(await projectRow(off.app, id)).toMatchObject({ slug: 'kept', hub_team_id: team(420) });
+  });
+
+  it('a release that meets a bind in flight waits for it, then undoes it whole', async () => {
+    const { app, ws, asOlga } = await world(43, {}, [projectTeam(430, 'meet')]);
+    const id = await insertProject(app, ws, 'meet');
+    const [mirrored] = await rows(app, `SELECT id FROM workspace_teams WHERE hub_team_id = $1`, [team(430)]);
+    // A run of the binding, stopped between its writes and its commit.
+    const run = await app.db.pool.connect();
+    await run.query('BEGIN');
+    await run.query(`UPDATE projects SET hub_team_id = $2 WHERE id = $1`, [id, team(430)]);
+    await run.query(`INSERT INTO project_teams (project_id, team_id, role) VALUES ($1, $2, 'editor')`, [
+      id,
+      mirrored.id
+    ]);
+    const release = asOlga(`/projects/${id}/release`, 'POST');
+    await untilSomeoneWaits(app);
+    await run.query('COMMIT');
+    run.release();
+    const answer = await release;
+    expect(answer.status).toBe(200);
+    expect(answer.body.released).toMatchObject({ hubTeamId: team(430), slug: 'meet', role: 'editor' });
+    expect(await projectRow(app, id)).toMatchObject({ slug: null, hub_team_id: null });
+    expect(await entries(app, id)).toEqual([]);
+  });
+
+  it('a run that puts an entry back while a release holds the project writes nothing once the release lands', async () => {
+    const { app, ws } = await world(44, {}, [projectTeam(440, 'back')]);
+    const id = await insertProject(app, ws, 'back');
+    await bindWorkspaceProjects(app.db.db, ws, { role: 'editor', createOnDemand: false });
+    expect(await entries(app, id)).toEqual([{ role: 'editor', hub_team_id: team(440) }]);
+    // The release holds the project's row while its delete of the entry is slowed.
+    await rows(
+      app,
+      `CREATE FUNCTION slow_drop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1.5); RETURN OLD; END $$`
+    );
+    await rows(
+      app,
+      `CREATE TRIGGER slow_drop BEFORE DELETE ON project_teams FOR EACH ROW EXECUTE FUNCTION slow_drop()`
+    );
+    const release = releaseProjectBinding(app.db.db, ws, id);
+    await new Promise((r) => setTimeout(r, 500));
+    // A run that reads the project as bound and its entry as carrying the wrong role: it wants to write the entry.
+    const run = bindWorkspaceProjects(app.db.db, ws, { role: 'viewer', createOnDemand: false });
+    const [undone, report] = await Promise.all([release, run]);
+    await rows(app, `DROP TRIGGER slow_drop ON project_teams`);
+    expect(undone).toMatchObject({ projectId: id, slug: 'back', hubTeamId: team(440), role: 'editor' });
+    expect(report.entries).toBe(0);
+    expect(await projectRow(app, id)).toMatchObject({ slug: null, hub_team_id: null });
+    expect(await entries(app, id)).toEqual([]);
+    // And the next runs leave it alone.
+    await bindWorkspaceProjects(app.db.db, ws, { role: 'viewer', createOnDemand: false });
+    expect(await projectRow(app, id)).toMatchObject({ slug: null, hub_team_id: null });
+    expect(await entries(app, id)).toEqual([]);
+  });
+
+  it('releases, runs and slugs given again at once: no 500, and every project ends bound with its one entry or unbound with none', async () => {
+    const K = 4;
+    const { app, ws, asOlga } = await world(
+      45,
+      {},
+      Array.from({ length: K }, (_, i) => projectTeam(450 + i, `r${i}`))
+    );
+    const ids: string[] = [];
+    for (let i = 0; i < K; i++) {
+      ids.push((await asOlga('/projects', 'POST', { name: `R${i}`, slug: `r${i}` })).body.id as string);
+    }
+    const statuses: Record<string, number> = {};
+    const thrown: string[] = [];
+    const tally = async (answer: Promise<Answer>) => {
+      const res = await answer;
+      const key = `${res.status} ${res.body?.error?.code ?? ''}`.trim();
+      statuses[key] = (statuses[key] ?? 0) + 1;
+    };
+    const run = () =>
+      bindWorkspaceProjects(app.db.db, ws, { role: 'editor', createOnDemand: false }).catch((e: unknown) => {
+        thrown.push(String((e as { cause?: Error }).cause?.message ?? (e as Error).message));
+      });
+    for (let round = 0; round < 12; round++) {
+      await Promise.all([
+        ...ids.map((id) => tally(asOlga(`/projects/${id}/release`, 'POST'))),
+        ...ids.map((id, i) => tally(asOlga(`/projects/${id}`, 'PATCH', { slug: `r${i}` }))),
+        run(),
+        run()
+      ]);
+    }
+    expect(thrown).toEqual([]);
+    expect(Object.keys(statuses).filter((k) => k.startsWith('5'))).toEqual([]);
+    expect(Object.keys(statuses).sort()).toEqual(expect.arrayContaining(['200', '409 project_not_bound']));
+    const state = await rows(
+      app,
+      `SELECT p.slug, p.hub_team_id, t.project_key,
+              (SELECT count(*)::int FROM project_teams pt WHERE pt.project_id = p.id) AS entries
+         FROM projects p LEFT JOIN workspace_teams t ON t.hub_team_id = p.hub_team_id
+        WHERE p.workspace_id = $1 ORDER BY p.created_at`,
+      [ws]
+    );
+    for (const row of state) {
+      if (row.hub_team_id === null) expect(row).toMatchObject({ entries: 0 });
+      else expect(row).toMatchObject({ slug: row.project_key, entries: 1 });
+    }
+  }, 240_000);
+
+  it('core.projects.release, for a tool’s own code: it undoes the binding, hands the recorder what it undid, and follows the caller’s transaction', async () => {
+    const { app, ws } = await world(46, {}, [projectTeam(460, 'tool')]);
+    const id = await insertProject(app, ws, 'tool');
+    const recorded: Array<{ reason: string; userId: string | undefined; released: unknown }> = [];
+    const quiet = { warn() {}, info() {}, error() {}, debug() {} } as never;
+    const core = createToolProjects({
+      db: app.db.db,
+      binding: { role: 'editor', createOnDemand: false },
+      logger: quiet,
+      record: async (_ws, report, by) => {
+        recorded.push({ reason: by.reason, userId: by.userId, released: report.released });
+      }
+    });
+    // Bound to nothing yet: nothing to release, nothing recorded.
+    expect(await core.release(ws, { projectId: id })).toBeNull();
+    await core.bind(ws, { projectId: id });
+    recorded.length = 0;
+    // Inside a transaction the tool rolls back, the release is undone with it.
+    await expect(
+      app.db.db.transaction(async (tx) => {
+        expect(await releaseProjectBinding(tx, ws, id)).toMatchObject({ hubTeamId: team(460) });
+        throw new Error('the tool’s own write failed');
+      })
+    ).rejects.toThrow('the tool’s own write failed');
+    expect(await projectRow(app, id)).toMatchObject({ slug: 'tool', hub_team_id: team(460) });
+    expect(await entries(app, id)).toEqual([{ role: 'editor', hub_team_id: team(460) }]);
+
+    const undone = await core.release(ws, { projectId: id, userId: 'u-steward' });
+    expect(undone).toMatchObject({ projectId: id, slug: 'tool', hubTeamId: team(460), role: 'editor' });
+    expect(undone!.team).toMatchObject({ slug: 'project-tool' });
+    expect(await projectRow(app, id)).toMatchObject({ slug: null, hub_team_id: null });
+    expect(await entries(app, id)).toEqual([]);
+    expect(recorded).toEqual([{ reason: 'tool', userId: 'u-steward', released: [undone] }]);
+    // Another workspace's id releases nothing of this one.
+    await core.bind(ws, { projectId: id });
+    await rows(app, `UPDATE projects SET slug = 'tool' WHERE id = $1`, [id]);
+    await core.bind(ws, { projectId: id });
+    expect(await core.release('00000000-0000-4000-8000-000000000000', { projectId: id })).toBeNull();
+    expect(await projectRow(app, id)).toMatchObject({ hub_team_id: team(460) });
+    // A tool that binds nothing releases nothing.
+    const none = createToolProjects({ db: app.db.db, binding: null, logger: quiet });
+    expect(await none.release(ws, { projectId: id })).toBeNull();
+    expect(await projectRow(app, id)).toMatchObject({ hub_team_id: team(460) });
   });
 });

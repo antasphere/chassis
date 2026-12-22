@@ -66,7 +66,7 @@ const PROJECT_ID = '[0-9a-fA-F-]{36}';
  */
 const PROJECT_REF = '[0-9a-zA-Z-]{1,60}';
 const PROJECT_RE = new RegExp(`^/api/v1/projects/${PROJECT_REF}$`);
-const PROJECT_ARCHIVE_RE = new RegExp(`^/api/v1/projects/${PROJECT_REF}/(?:archive|unarchive)$`);
+const PROJECT_ARCHIVE_RE = new RegExp(`^/api/v1/projects/${PROJECT_REF}/(?:archive|unarchive|release)$`);
 const PROJECT_MEMBERS_RE = new RegExp(`^/api/v1/projects/${PROJECT_REF}/members$`);
 const PROJECT_MEMBER_RE = new RegExp(`^/api/v1/projects/${PROJECT_REF}/members/[^/]+$`);
 const PROJECT_TEAM_RE = new RegExp(`^/api/v1/projects/${PROJECT_REF}/teams/${PROJECT_ID}$`);

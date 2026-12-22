@@ -7,13 +7,16 @@ export {
 } from './access.js';
 export {
   bindWorkspaceProjects,
+  emptyBindingReport,
   isEmptyBindingReport,
+  releaseProjectBinding,
   type BindOptions,
   type ProjectBindingCandidate,
   type ProjectBindingGuard,
   type ProjectBindingReason,
   type ProjectBindingRecorder,
   type ProjectBindingReport,
+  type ProjectRelease,
   type ProjectTeamsBinding
 } from './binding.js';
 export { ensureProject, type EnsureOutcome } from './ensure.js';

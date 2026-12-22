@@ -64,7 +64,8 @@ writes a slug. In a workspace the hub manages, and nowhere else:
   you declared, written in the same transaction as the bind: a project is never bound without it. It
   is marked `managed: true` in the members list. A change of its role and its removal answer 403
   `managed_by_hub`, to a manager and to an owner alike, with the hub's address in
-  `details.manageUrl`. Every pass writes it again, role included, so a row changed behind the routes
+  `details.manageUrl`. An owner's way out for one project is the release
+  ("Releasing one project", below). Every pass writes it again, role included, so a row changed behind the routes
   is put back.
 - **An entry written by hand for that same team is taken over.** One entry at the declared role is
   the rule, so a team a manager had put on the project at `manager` holds `editor` (your declared
@@ -90,7 +91,8 @@ Each change is audited as the system's own (`project.team_bind`, `project.team_u
 `project.slug_follow`, actor `system`) and counted (`hub_project_bindings_total{change}`), whoever
 made it. `metadata.reason` says who: `hub_reconcile` (a pass), `slug_write` (a slug written at create
 or by an edit), `ensure`, or `tool` (your own `core.projects.bind`); for a request,
-`metadata.byUserId` is the person whose request it was.
+`metadata.byUserId` is the person whose request it was. A release is on record too
+(`project.team_release`, "Releasing one project" below).
 
 Two things to know before you rely on it:
 
@@ -143,6 +145,37 @@ refusals `managed_by_hub` never fire: the entries the binding wrote are ordinary
 changes or removes, and the slugs are changed by hand. Nothing is deleted by the switch and nobody
 loses access by it. Declared again later, the binding takes up where the rows are: a project still
 pointing at its team is bound again, one whose team is gone is unbound.
+
+### Releasing one project
+
+`projectTeams: false` is the exit for a whole tool. One project has its own: an owner or an admin of
+the workspace releases it from its team, in the tool, with no SQL.
+
+- **What it does.** In one transaction the team's entry is dropped, the project is bound to nothing
+  and its slug is cleared. The slug goes because it is what binds: a released project that kept its
+  team's key would be bound again by the next pass. The project, everything in it and every entry a
+  person holds on it stay; the team's people keep only the access they hold in their own name. Giving
+  the project the slug again binds it again. An archived project is released like a live one.
+- **Who may.** An owner or an admin of the workspace. A reader who is neither is answered
+  `403 forbidden`, a project manager included; a project bound to no team answers
+  `409 project_not_bound`; a project the caller cannot read answers 404, as everywhere.
+- **Where.** `POST /api/v1/projects/{id}/release` answers `{ project, released }`, `released` holding
+  the team's `hubTeamId`, the `slug` the project carried, the `team` as the tool mirrors it and the
+  `role` its entry held. `client.releaseProject(ref)` in the SDK. `projects release <project>` on the
+  command line: without `--yes` it changes nothing and names the team that loses its way in, with
+  `--yes` it releases. There is no MCP tool for it.
+- **From your own code.** `core.projects.release(workspaceId, { projectId, conn, userId })`, for a
+  tool whose own record is what proved the project's name, when that record is taken away. It asks
+  nobody: who may is yours to check before the call. It returns what it undid, or null when there was
+  nothing to release. Like `bind`, make it the last statement of your own transaction.
+- **On record.** `project.team_release`, counted as `hub_project_bindings_total{change="released"}`.
+  Through the route the line is the person's own (they are its actor), with `reason: "release"`; from
+  your code it is the system's, with `reason: "tool"` and `byUserId` when you passed one. Either way
+  `metadata` names the team (`hubTeamId`, `teamSlug`, `teamName`), the `slug` and the `role` held.
+
+Use the release for one project that should not be open to its team any more, or whose team was
+marked by mistake. Use `projectTeams: false` when the tool should not bind at all. A release is not a
+way to rename: a bound project's slug follows its team's key, changed at the hub.
 
 ### Before existing teams are marked
 

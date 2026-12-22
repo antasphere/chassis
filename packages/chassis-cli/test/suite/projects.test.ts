@@ -574,6 +574,72 @@ describe(`${bin} projects`, () => {
     createdAt: '2026-01-02T03:04:05.000Z'
   };
 
+  // ── release ────────────────────────────────────────────────────────────────
+
+  const RELEASED = {
+    project: { ...BOUND, slug: null, hubTeamId: null },
+    released: {
+      hubTeamId: BOUND.hubTeamId,
+      slug: 'atlas',
+      team: { id: 't-1', slug: 'project-atlas', name: 'Atlas team' },
+      role: 'editor'
+    }
+  };
+
+  it('release without --yes changes nothing: it reads the project and names the team that loses its way in', async () => {
+    const h = harness([
+      { body: BOUND },
+      { body: { members: [MEMBER], nextCursor: 'next' } },
+      { body: { members: [{ ...TEAM_ENTRY, name: 'Atlas team' }], nextCursor: null } }
+    ]);
+    expect(await run(['projects', 'release', 'atlas', ...WIRED], h.io)).not.toBe(0);
+    expect(h.calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      'GET /api/v1/projects/atlas',
+      'GET /api/v1/projects/p-1/members?limit=100',
+      'GET /api/v1/projects/p-1/members?cursor=next&limit=100'
+    ]);
+    expect(h.err()).toContain(
+      'Releasing "Atlas" takes its team "Atlas team" (2 members, editor) off the project'
+    );
+    expect(h.err()).toContain('clears its slug "atlas"');
+    expect(h.err()).toContain('Rerun with --yes');
+    expect(h.out()).toBe('');
+  });
+
+  it('release without --yes on a project bound to no team says there is nothing to release, and asks nothing more', async () => {
+    const h = harness([{ body: SLUGGED }]);
+    expect(await run(['projects', 'release', 'atlas', ...WIRED], h.io)).not.toBe(0);
+    expect(h.calls).toHaveLength(1);
+    expect(h.err()).toContain('bound to no team');
+  });
+
+  it('release --yes → POST /api/v1/projects/:id/release, and says what the team held and how to bind again', async () => {
+    const h = harness([{ body: RELEASED }]);
+    expect(await run(['projects', 'release', 'atlas', '--yes', ...WIRED], h.io)).toBe(0);
+    expect(h.calls).toEqual([{ method: 'POST', path: '/api/v1/projects/atlas/release', body: undefined }]);
+    expect(h.out()).toContain('Released "Atlas" from its team "Atlas team", which held editor.');
+    expect(h.out()).toContain('It has no slug and is bound to no team.');
+    expect(h.out()).toContain('projects update p-1 --slug atlas');
+  });
+
+  it('release --yes --json prints { project, released } byte-exactly', async () => {
+    const body = { ...RELEASED, project: { ...RELEASED.project, name: RAW_NAME } };
+    const h = harness([{ body }]);
+    expect(await run(['projects', 'release', 'atlas', '--yes', '--json', ...WIRED], h.io)).toBe(0);
+    expect(h.out()).toBe(`${JSON.stringify(body, null, 2)}\n`);
+  });
+
+  it('release --yes explains the two refusals: a project bound to no team, and a person who is neither owner nor admin', async () => {
+    const none = harness([refusal(409, 'project_not_bound')]);
+    expect(await run(['projects', 'release', 'atlas', '--yes', ...WIRED], none.io)).not.toBe(0);
+    expect(none.err()).toContain('bound to no team, so there is nothing to release');
+    const no = harness([
+      refusal(403, 'forbidden', 'Only an owner or an admin of the workspace releases a project from its team')
+    ]);
+    expect(await run(['projects', 'release', 'atlas', '--yes', ...WIRED], no.io)).not.toBe(0);
+    expect(no.err()).toContain('Only an owner or an admin of the workspace releases a project from its team');
+  });
+
   it('every verb sends the slug where the id went: the server reads either', async () => {
     const verbs: Array<[string[], string, string]> = [
       [['get', 'atlas'], 'GET', '/api/v1/projects/atlas'],
@@ -729,6 +795,6 @@ describe(`${bin} projects`, () => {
     const h = harness();
     expect(await run(['completion', 'zsh'], h.io)).toBe(0);
     expect(h.out()).toContain('projects');
-    expect(h.out()).toContain('list get create ensure update archive unarchive members');
+    expect(h.out()).toContain('list get create ensure update archive unarchive release members');
   });
 });

@@ -95,6 +95,8 @@ describe('requiredScopeFor: a project by id or by slug', () => {
     expect(requiredScopeFor(p, 'DELETE')).toBeNull();
     expect(requiredScopeFor(`${p}/archive`, 'POST')).toBe('w');
     expect(requiredScopeFor(`${p}/unarchive`, 'POST')).toBe('w');
+    expect(requiredScopeFor(`${p}/release`, 'POST')).toBe('w');
+    expect(requiredScopeFor(`${p}/release`, 'GET')).toBeNull();
     expect(requiredScopeFor(`${p}/members`, 'GET')).toBe('r');
     expect(requiredScopeFor(`${p}/members`, 'POST')).toBe('w');
     expect(requiredScopeFor(`${p}/members/some-user`, 'PATCH')).toBe('w');

@@ -252,3 +252,25 @@ export const projectEnsureResultSchema = z.object({
   created: z.boolean()
 });
 export type ProjectEnsureResult = z.infer<typeof projectEnsureResultSchema>;
+
+/**
+ * `POST /projects/{id}/release`: a bound project taken back from its team by
+ * an owner or an admin of the workspace. The team's entry is dropped and the
+ * project's slug cleared, so nothing binds it again until someone gives it
+ * the slug again; the project and its content stay.
+ */
+export const projectReleaseResultSchema = z.object({
+  /** The project after the release: no slug, bound to no team. */
+  project: projectSchema,
+  released: z.object({
+    /** The hub id of the team the project was bound to. */
+    hubTeamId: z.string(),
+    /** The slug the project carried, its team's key. */
+    slug: z.string().nullable(),
+    /** The team as this tool mirrors it, or null when it no longer holds one. */
+    team: z.object({ id: z.string(), slug: z.string(), name: z.string() }).nullable(),
+    /** The role the team's entry held on the project, or null when the entry was missing. */
+    role: projectRoleSchema.nullable()
+  })
+});
+export type ProjectReleaseResult = z.infer<typeof projectReleaseResultSchema>;
