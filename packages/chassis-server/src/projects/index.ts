@@ -11,6 +11,8 @@ export {
   type BindOptions,
   type ProjectBindingCandidate,
   type ProjectBindingGuard,
+  type ProjectBindingReason,
+  type ProjectBindingRecorder,
   type ProjectBindingReport,
   type ProjectTeamsBinding
 } from './binding.js';

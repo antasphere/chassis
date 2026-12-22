@@ -1044,7 +1044,14 @@ async function assemblePlatform<
     },
     siblings,
     hub: hubRequests,
-    projects: createToolProjects({ db: db.db, binding: projectTeams, logger }),
+    projects: createToolProjects({
+      db: db.db,
+      binding: projectTeams,
+      logger,
+      record: hubReconciler
+        ? (workspaceId, report, by) => hubReconciler.recordBindings(workspaceId, report, by)
+        : undefined
+    }),
     overrides: overrides.tool
   };
   const domain = tool.services(serviceCore);
@@ -1110,6 +1117,9 @@ async function assemblePlatform<
     // tool call the hub in a loop.
     projectTeams,
     refreshCallerProjects: hubReconciler ? throttledRefresh(hubReconciler) : undefined,
+    recordProjectBindings: hubReconciler
+      ? (workspaceId, report, by) => hubReconciler.recordBindings(workspaceId, report, by)
+      : undefined,
     // Cloud only: the refusal page's hint (/me.hubDenied), read from the
     // reconciler's memory of the last definitive hub list. undefined on oss.
     hubDeniedOrgs: hubReconciler ? (userId) => hubReconciler.deniedOrgs(userId) : undefined,
@@ -1505,9 +1515,11 @@ export async function releasePlatform<
 
 /**
  * `ensure`'s second look (chassis 2.3.0): one forced pass of the caller's own
- * reconcile, at most once per person per five seconds on this replica. The
- * pass itself never throws (it answers its outcome); a caller inside the
- * window gets no pass and reads the rows the last one left.
+ * reconcile, at most once per person per five seconds on this replica, and
+ * with it the organization's whole team list, read again at most once per
+ * second per organization (`orgTeamsEnsureFloorMs`). The pass itself never
+ * throws (it answers its outcome); a caller inside the window gets no pass
+ * and reads the rows the last one left.
  */
 function throttledRefresh(reconciler: HubOrgReconciler): (userId: string) => Promise<void> {
   const last = new Map<string, number>();
@@ -1518,6 +1530,9 @@ function throttledRefresh(reconciler: HubOrgReconciler): (userId: string) => Pro
     if (at !== undefined && now - at < WINDOW_MS) return;
     pruneOversized(last, (value) => now - value >= WINDOW_MS);
     last.set(userId, now);
-    await reconciler.forceReconcile(userId);
+    // The organization's whole team list too, whatever its window says: the
+    // team may have been made a moment ago with nobody seated in it, and an
+    // owner's own seats would never carry it.
+    await reconciler.forceReconcile(userId, undefined, { freshOrgTeams: true });
   };
 }

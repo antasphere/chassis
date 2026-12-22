@@ -66,7 +66,8 @@ const DIALS = {
   retryMs: 250,
   orgsTimeoutMs: 400,
   tokenTimeoutMs: 2_000,
-  orgTeamsTtlMs: 1_000
+  orgTeamsTtlMs: 1_000,
+  orgTeamsEnsureFloorMs: 100
 };
 let clock = Date.now();
 const now = () => clock;
@@ -691,6 +692,26 @@ describe('a project binds to the project team whose key is its slug', () => {
         slug: 'eta',
         hubTeamId: ETA.id,
         myRole: 'editor'
+      });
+    });
+
+    it('a project team made a moment ago with nobody seated in it: an admin’s first ensure makes the project', async () => {
+      const ada = person('ada-fresh-team', ORG, 'admin');
+      seat(ada, []);
+      // Her login reads the organization's whole team list: the mirror is full and its window fresh.
+      ada.cookie = await sso.ssoLogin(app, hub, ada.fixture);
+      const asAda = call(app, ada, ws);
+      // The team is made now, at the hub only, and nobody sits in it: no
+      // person's own seats will ever carry it to the tool.
+      const THETA = projectTeam(23, 'theta', 'Theta');
+      hub.setOrgTeams(ORG, [...ALL(), THETA]);
+      // Past the floor of ensure's own read, far inside the list's ordinary window.
+      clock += DIALS.orgTeamsEnsureFloorMs + 50;
+      const res = await asAda('/projects/ensure', { method: 'POST', body: { slug: 'theta' } });
+      expect(res.status).toBe(201);
+      expect(await readJson(res)).toMatchObject({
+        created: true,
+        project: { slug: 'theta', name: 'Theta', hubTeamId: THETA.id }
       });
     });
   });

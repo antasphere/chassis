@@ -44,7 +44,13 @@ import {
   projectRole,
   projectRoleExpression
 } from '../projects/access.js';
-import { bindWorkspaceProjects, type ProjectTeamsBinding } from '../projects/binding.js';
+import {
+  bindWorkspaceProjects,
+  type ProjectBindingReason,
+  type ProjectBindingRecorder,
+  type ProjectBindingReport,
+  type ProjectTeamsBinding
+} from '../projects/binding.js';
 import { ensureProject } from '../projects/ensure.js';
 import { projectIdByRef } from '../projects/ref.js';
 import type { Logger } from '../logger.js';
@@ -84,6 +90,13 @@ export interface ProjectRouteDeps {
    * yet). Throttled by its giver; undefined on oss.
    */
   refreshCaller?: ((userId: string) => Promise<void>) | undefined;
+  /**
+   * Cloud edition only: audits and counts what a binding made inside a
+   * request changed (a slug written at create or by an edit, `ensure`), the
+   * same record a pass of the reconciler leaves. undefined on oss, where
+   * nothing binds.
+   */
+  recordBindings?: ProjectBindingRecorder | undefined;
   logger?: Logger | undefined;
 }
 
@@ -102,9 +115,6 @@ function isSlugTaken(e: unknown): boolean {
   }
   return false;
 }
-
-/** Thrown inside a write's transaction to roll it back and answer `slug_taken`. */
-class SlugTaken extends Error {}
 
 /** A Postgres foreign-key violation (SQLSTATE 23503) on the named constraint, down drizzle's `cause` chain. */
 function isForeignKeyViolation(e: unknown, constraint: string): boolean {
@@ -133,7 +143,7 @@ type ProjectWireRow = {
   memberCount: number;
 };
 
-const toWire = (p: ProjectWireRow & { myRole: ProjectRole }) => ({
+const projectToWire = (p: ProjectWireRow & { myRole: ProjectRole }) => ({
   id: p.id,
   slug: p.slug,
   hubTeamId: p.hubTeamId,
@@ -165,7 +175,7 @@ const memberToWire = (m: {
   createdAt: m.createdAt.toISOString()
 });
 
-const teamToWire = (t: {
+const teamEntryToWire = (t: {
   teamId: string;
   slug: string;
   name: string;
@@ -271,6 +281,17 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
   const { db, webhooks } = deps;
   const binding = deps.projectTeams;
 
+  // A tool that binds NOTHING (`projectTeams: false`) holds nothing of the
+  // hub's on a project, whatever its rows say: a tool that bound projects
+  // and was then switched off gets them back as its own. No project is
+  // answered as bound, no entry as managed, and the refusals below never
+  // fire; the rows are left as they are (nothing is deleted by the switch,
+  // nobody loses access by it), so a manager edits or removes them by hand.
+  const toWire = (p: ProjectWireRow & { myRole: ProjectRole }) =>
+    projectToWire(binding === null ? { ...p, hubTeamId: null } : p);
+  const teamToWire = (t: Parameters<typeof teamEntryToWire>[0]) =>
+    teamEntryToWire(binding === null ? { ...t, managed: false } : t);
+
   /**
    * The refusal of a hand edit of what the binding owns: the entry of the
    * project's own team, and the slug of a bound project. 403, the members'
@@ -301,10 +322,31 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
   const maySetSlug = (principal: Principal): boolean =>
     binding === null || !principal.accountRef || principal.role === 'owner' || principal.role === 'admin';
 
-  /** The binding, for one project, inside the write that changed its slug. Nothing on a tool that binds nothing. */
-  const bindAfterSlugWrite = async (tx: DbConn, principal: Principal, projectId: string): Promise<void> => {
+  /**
+   * The binding, for one project, inside the write that changed its slug.
+   * Nothing on a tool that binds nothing. What it changed goes into `sink`,
+   * for the route to record once its transaction is committed.
+   */
+  const bindAfterSlugWrite = async (
+    tx: DbConn,
+    principal: Principal,
+    projectId: string,
+    sink: ProjectBindingReport[]
+  ): Promise<void> => {
     if (binding === null || !principal.accountRef) return;
-    await bindWorkspaceProjects(tx, principal.workspaceId, binding, { projectId, logger: deps.logger });
+    sink.push(
+      await bindWorkspaceProjects(tx, principal.workspaceId, binding, { projectId, logger: deps.logger })
+    );
+  };
+  /** Audit and count the bindings a committed request made. Never throws (the recorder's own rule). */
+  const recordBindings = async (
+    principal: Principal,
+    reports: ProjectBindingReport[],
+    reason: ProjectBindingReason
+  ): Promise<void> => {
+    for (const report of reports) {
+      await deps.recordBindings?.(principal.workspaceId, report, { reason, userId: principal.userId });
+    }
   };
 
   // Projects are a workspace-level surface: a guest membership exists for
@@ -441,12 +483,14 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
     const body = c.req.valid('json');
     if (body.slug !== undefined && !maySetSlug(principal)) return c.json(SLUG_RESTRICTED, 403);
     let created: (ProjectWireRow & { myRole: ProjectRole }) | null;
+    const bindings: ProjectBindingReport[] = [];
     try {
-      created = await createProject(principal, body);
+      created = await createProject(principal, body, bindings);
     } catch (cause) {
-      if (cause instanceof SlugTaken || isSlugTaken(cause)) return c.json(SLUG_TAKEN, 409);
+      if (isSlugTaken(cause)) return c.json(SLUG_TAKEN, 409);
       throw cause;
     }
+    await recordBindings(principal, bindings, 'slug_write');
     // The principal resolved from an active membership a moment ago; losing
     // it mid-request is a revoked caller, answered like any other.
     if (!created) return c.json(err('unauthenticated', 'Authentication required'), 401);
@@ -467,7 +511,8 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
       slug?: string | undefined;
       description?: string | undefined;
       metadata?: Record<string, unknown> | undefined;
-    }
+    },
+    bindings: ProjectBindingReport[]
   ): Promise<(ProjectWireRow & { myRole: ProjectRole }) | null> =>
     db.transaction(async (tx) => {
       const [membership] = await tx
@@ -508,7 +553,7 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
         subjects: { project: project!.id },
         data: { projectId: project!.id, name: body.name, createdBy: principal.userId }
       });
-      if (body.slug !== undefined) await bindAfterSlugWrite(tx, principal, project!.id);
+      if (body.slug !== undefined) await bindAfterSlugWrite(tx, principal, project!.id, bindings);
       return readProject(tx, principal, project!.id);
     });
 
@@ -524,11 +569,13 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
     const { slug } = c.req.valid('json');
     const attempt = () => ensureProject(db, principal, slug, binding, { webhooks, logger: deps.logger });
     let outcome = await attempt();
+    await recordBindings(principal, outcome.bindings, 'ensure');
     if (outcome.kind === 'none' && binding?.createOnDemand && principal.accountRef && deps.refreshCaller) {
       // The project team may be minutes old at the hub and not mirrored yet:
       // one forced pass of the caller's own reconcile, then a second look.
       await deps.refreshCaller(principal.userId);
       outcome = await attempt();
+      await recordBindings(principal, outcome.bindings, 'ensure');
     }
     if (outcome.kind === 'none') {
       return c.json(
@@ -571,13 +618,16 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
     // its team's key and is the hub's to move; and in a hub-managed workspace
     // of a tool that binds, a slug set by hand is an owner's or an admin's.
     const slugChange = patch.slug !== undefined && patch.slug !== gate.project.slug;
-    if (slugChange && gate.project.hubTeamId !== null) return c.json(BOUND_SLUG_REFUSAL, 403);
+    if (slugChange && binding !== null && gate.project.hubTeamId !== null) {
+      return c.json(BOUND_SLUG_REFUSAL, 403);
+    }
     if (slugChange && patch.slug !== null && !maySetSlug(principal)) return c.json(SLUG_RESTRICTED, 403);
     // `archived_at IS NULL` again in the WHERE: an archive landing between
     // the gate and this write must win. So must a binding: `hub_team_id IS
     // NULL` when the slug moves, so a project bound since the gate keeps the
     // slug its team gave it.
     let updated: { id: string }[];
+    const bindings: ProjectBindingReport[] = [];
     try {
       updated = await db.transaction(async (tx) => {
         const rows = await tx
@@ -594,21 +644,24 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
               eq(projects.id, id),
               eq(projects.workspaceId, principal.workspaceId),
               isNull(projects.archivedAt),
-              ...(slugChange ? [isNull(projects.hubTeamId)] : [])
+              ...(slugChange && binding !== null ? [isNull(projects.hubTeamId)] : [])
             )
           )
           .returning({ id: projects.id });
-        if (rows.length > 0 && slugChange && patch.slug !== null) await bindAfterSlugWrite(tx, principal, id);
+        if (rows.length > 0 && slugChange && patch.slug !== null) {
+          await bindAfterSlugWrite(tx, principal, id, bindings);
+        }
         return rows;
       });
     } catch (cause) {
       if (isSlugTaken(cause)) return c.json(SLUG_TAKEN, 409);
       throw cause;
     }
+    await recordBindings(principal, bindings, 'slug_write');
     if (updated.length === 0) {
       // Archived since the gate, or bound since the gate: say which.
       const now = await readProject(db, principal, id);
-      if (now && now.archivedAt === null && slugChange && now.hubTeamId !== null) {
+      if (now && now.archivedAt === null && slugChange && binding !== null && now.hubTeamId !== null) {
         return c.json(BOUND_SLUG_REFUSAL, 403);
       }
       return c.json(archived(), 409);
@@ -982,7 +1035,7 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
     const id = gate.project.id;
     const target = await findProjectTeam(db, id, teamId);
     if (!target) return c.json(err('team_not_found', 'This team is not a member of the project'), 404);
-    if (target.managed) return c.json(MANAGED_ENTRY_REFUSAL, 403);
+    if (binding !== null && target.managed) return c.json(MANAGED_ENTRY_REFUSAL, 403);
     const done = await whileLive(principal, id, (tx) =>
       tx.update(projectTeams).set({ role }).where(eq(projectTeams.id, target.id))
     );
@@ -1004,7 +1057,7 @@ export function registerProjectRoutes(api: OpenAPIHono, deps: ProjectRouteDeps):
     const id = gate.project.id;
     const target = await findProjectTeam(db, id, teamId);
     if (!target) return c.json(err('team_not_found', 'This team is not a member of the project'), 404);
-    if (target.managed) return c.json(MANAGED_ENTRY_REFUSAL, 403);
+    if (binding !== null && target.managed) return c.json(MANAGED_ENTRY_REFUSAL, 403);
     const done = await whileLive(principal, id, (tx) =>
       tx.delete(projectTeams).where(eq(projectTeams.id, target.id))
     );

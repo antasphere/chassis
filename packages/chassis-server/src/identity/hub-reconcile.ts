@@ -8,6 +8,8 @@ import { projectOrgMembership, projectOrgTeams, projectTeamSeats } from './hub-p
 import {
   bindWorkspaceProjects,
   isEmptyBindingReport,
+  type ProjectBindingReason,
+  type ProjectBindingReport,
   type ProjectTeamsBinding
 } from '../projects/binding.js';
 import type { HubDeniedOrg, HubUserClient, LoginAccessToken } from './hub-user-client.js';
@@ -61,6 +63,13 @@ export interface HubFederationDials {
    * re-tried at most once per `retryMs`.
    */
   orgTeamsTtlMs: number;
+  /**
+   * The floor under the one read that skips that window on a person's
+   * request: `ensure` on a miss reads the organization's whole team list
+   * again, but never twice within this interval for one organization on this
+   * replica, however many people miss at once.
+   */
+  orgTeamsEnsureFloorMs: number;
 }
 
 export const DEFAULT_FEDERATION_DIALS: HubFederationDials = {
@@ -73,7 +82,8 @@ export const DEFAULT_FEDERATION_DIALS: HubFederationDials = {
   // Must cover probe + presentation under the refresh lock (hub-grant.ts
   // clamps it up if not): 5 s + 5 s + 2 s headroom.
   lockWatchdogMs: 12_000,
-  orgTeamsTtlMs: 5 * 60_000
+  orgTeamsTtlMs: 5 * 60_000,
+  orgTeamsEnsureFloorMs: 1_000
 };
 
 /**
@@ -224,10 +234,23 @@ export class HubOrgReconciler {
    * OWN outcome (not the windowed verdict): the fail-CLOSED login requires
    * this very pass to have succeeded, never a recent cached one.
    */
-  async forceReconcile(localUserId: string, login?: LoginAccessToken): Promise<ReconcilePassOutcome> {
-    const flight = this.runPass(localUserId, login).finally(() => {
-      if (this.inFlight.get(localUserId) === flight) this.inFlight.delete(localUserId);
-    });
+  async forceReconcile(
+    localUserId: string,
+    login?: LoginAccessToken,
+    /**
+     * `freshOrgTeams`: read each organization's WHOLE team list in this pass
+     * whatever its five-minute window says, as a login does. For the one
+     * caller that cannot wait for the window: `ensure` on a miss, where the
+     * project team may be seconds old at the hub and the caller not seated in
+     * it (an owner, an admin). The failure throttle still applies.
+     */
+    opts: { freshOrgTeams?: boolean } = {}
+  ): Promise<ReconcilePassOutcome> {
+    const flight = this.runPass(localUserId, login, opts.freshOrgTeams === true ? 'ensure' : false).finally(
+      () => {
+        if (this.inFlight.get(localUserId) === flight) this.inFlight.delete(localUserId);
+      }
+    );
     // Concurrent cached reconciles join this pass instead of doubling it.
     this.inFlight.set(localUserId, flight);
     return flight;
@@ -255,7 +278,11 @@ export class HubOrgReconciler {
     return { kind: 'unavailable' };
   }
 
-  private async runPass(localUserId: string, login?: LoginAccessToken): Promise<ReconcilePassOutcome> {
+  private async runPass(
+    localUserId: string,
+    login?: LoginAccessToken,
+    freshOrgTeams: false | 'ensure' = false
+  ): Promise<ReconcilePassOutcome> {
     try {
       const result = await this.deps.client.orgs(localUserId, login);
       if (result.kind === 'no_link') {
@@ -395,7 +422,12 @@ export class HubOrgReconciler {
               });
             });
             // Then the org's whole team list, when it is due (never fails the pass).
-            await this.refreshOrgTeams(localUserId, org.id, projected.workspaceId, login !== undefined);
+            await this.refreshOrgTeams(
+              localUserId,
+              org.id,
+              projected.workspaceId,
+              login !== undefined ? 'login' : freshOrgTeams
+            );
             // Then the binding, on the teams as the two steps above left
             // them: one read when nothing moved (never fails the pass).
             await this.bindProjects(projected.workspaceId, org.id);
@@ -499,8 +531,12 @@ export class HubOrgReconciler {
     localUserId: string,
     hubOrgId: string,
     workspaceId: string,
-    /** A login: the freshest signal there is, read whatever the window says (the login pass's own rule). */
-    force = false
+    /**
+     * Read whatever the window says: a login (the freshest signal there is,
+     * the login pass's own rule), or an `ensure` that missed, which reads
+     * again unless the list was read within `orgTeamsEnsureFloorMs`.
+     */
+    force: false | 'login' | 'ensure' = false
   ): Promise<void> {
     const now = this.now();
     const entry = this.orgTeams.get(hubOrgId);
@@ -508,7 +544,9 @@ export class HubOrgReconciler {
       // A login skips the window, never the failure throttle: a hub whose
       // team list hangs must not cost every sign-in one timeout per org
       // (verifier round 2).
-      if (!force && entry.refreshedAt > 0 && now - entry.refreshedAt < this.dials.orgTeamsTtlMs) return;
+      const age = now - entry.refreshedAt;
+      if (!force && entry.refreshedAt > 0 && age < this.dials.orgTeamsTtlMs) return;
+      if (force === 'ensure' && entry.refreshedAt > 0 && age < this.dials.orgTeamsEnsureFloorMs) return;
       if (entry.lastAttemptAt > entry.refreshedAt && now - entry.lastAttemptAt < this.dials.retryMs) return;
     }
     let outcome: OrgTeamsRefreshOutcome;
@@ -566,39 +604,7 @@ export class HubOrgReconciler {
         logger: this.deps.logger
       });
       if (isEmptyBindingReport(report)) return;
-      this.projectBindings.inc({ change: 'bound' }, report.bound.length);
-      this.projectBindings.inc({ change: 'unbound' }, report.unbound.length);
-      this.projectBindings.inc({ change: 'renamed' }, report.renamed.length);
-      for (const row of report.bound) {
-        await this.deps.audit.write({
-          workspaceId,
-          principal: null,
-          action: 'project.team_bind',
-          resourceType: 'project',
-          resourceId: row.projectId,
-          metadata: { reason: 'hub_reconcile', slug: row.slug, hubTeamId: row.hubTeamId, role: binding.role }
-        });
-      }
-      for (const row of report.unbound) {
-        await this.deps.audit.write({
-          workspaceId,
-          principal: null,
-          action: 'project.team_unbind',
-          resourceType: 'project',
-          resourceId: row.projectId,
-          metadata: { reason: 'hub_reconcile', hubTeamId: row.hubTeamId }
-        });
-      }
-      for (const row of report.renamed) {
-        await this.deps.audit.write({
-          workspaceId,
-          principal: null,
-          action: 'project.slug_follow',
-          resourceType: 'project',
-          resourceId: row.projectId,
-          metadata: { reason: 'hub_reconcile', from: row.from, to: row.to }
-        });
-      }
+      await this.recordBindings(workspaceId, report, { reason: 'hub_reconcile' });
       this.deps.logger.info(
         {
           hubOrgId,
@@ -612,6 +618,68 @@ export class HubOrgReconciler {
       );
     } catch (err) {
       this.deps.logger.warn({ err, hubOrgId, workspaceId }, 'hub reconcile: binding the projects failed');
+    }
+  }
+
+  /**
+   * Audit and count what one run of the binding changed, WHOEVER ran it: a
+   * pass here, a slug written at create or by an edit, `ensure`, a tool's own
+   * `core.projects.bind`. One audit line per change, the system's own
+   * (`principal: null`), with the reason and, for a request, the person whose
+   * request it was. A binding that took over an entry written by hand says
+   * the role that entry had (`replacedRole`). Never throws.
+   */
+  async recordBindings(
+    workspaceId: string,
+    report: ProjectBindingReport,
+    by: { reason: ProjectBindingReason; userId?: string | undefined }
+  ): Promise<void> {
+    const binding = this.deps.projectTeams;
+    if (!binding || isEmptyBindingReport(report)) return;
+    try {
+      this.projectBindings.inc({ change: 'bound' }, report.bound.length);
+      this.projectBindings.inc({ change: 'unbound' }, report.unbound.length);
+      this.projectBindings.inc({ change: 'renamed' }, report.renamed.length);
+      const who = by.userId ? { byUserId: by.userId } : {};
+      for (const row of report.bound) {
+        await this.deps.audit.write({
+          workspaceId,
+          principal: null,
+          action: 'project.team_bind',
+          resourceType: 'project',
+          resourceId: row.projectId,
+          metadata: {
+            reason: by.reason,
+            slug: row.slug,
+            hubTeamId: row.hubTeamId,
+            role: binding.role,
+            ...(row.replacedRole !== null ? { replacedRole: row.replacedRole } : {}),
+            ...who
+          }
+        });
+      }
+      for (const row of report.unbound) {
+        await this.deps.audit.write({
+          workspaceId,
+          principal: null,
+          action: 'project.team_unbind',
+          resourceType: 'project',
+          resourceId: row.projectId,
+          metadata: { reason: by.reason, hubTeamId: row.hubTeamId, ...who }
+        });
+      }
+      for (const row of report.renamed) {
+        await this.deps.audit.write({
+          workspaceId,
+          principal: null,
+          action: 'project.slug_follow',
+          resourceType: 'project',
+          resourceId: row.projectId,
+          metadata: { reason: by.reason, from: row.from, to: row.to, ...who }
+        });
+      }
+    } catch (err) {
+      this.deps.logger.warn({ err, workspaceId }, 'project binding: recording what a run changed failed');
     }
   }
 

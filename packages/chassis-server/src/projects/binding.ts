@@ -1,6 +1,6 @@
-import { sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { ProjectRole } from '@antasphere/chassis-contract';
-import type { Db, DbConn } from '@antasphere/chassis-db';
+import { projects, type Db, type DbConn } from '@antasphere/chassis-db';
 import type { Logger } from '../logger.js';
 
 /**
@@ -14,13 +14,19 @@ import type { Logger } from '../logger.js';
  *
  *  - **Bind.** A project whose `slug` equals a project team's key, and which
  *    is bound to nothing, is bound to that team (`projects.hub_team_id` = the
- *    team's hub id), after the tool's guard, if it declared one, said yes.
+ *    team's hub id), after the tool's guard, if it declared one, said yes. A
+ *    guard that throws refuses that one project and no other.
  *  - **The managed entry.** A bound project holds ONE `project_teams` entry
- *    for its team, at the role the tool declares. Nobody edits or removes it
- *    by hand (`api/projects.ts` answers `managed_by_hub`), and every run here
- *    writes it again, role included.
+ *    for its team, at the role the tool declares. It is written in the same
+ *    transaction as the bind, so no project is ever bound without it; an
+ *    entry a person had written by hand for that team is taken over, and the
+ *    report says the role it had. Nobody edits or removes it by hand
+ *    (`api/projects.ts` answers `managed_by_hub`), and every run here writes
+ *    it again, role included.
  *  - **Follow.** The binding is by the team's hub ID. When the team's key
- *    changes at the hub, the bound project's slug moves with it.
+ *    changes at the hub, the bound project's slug moves with it, unless
+ *    another project holds that name: then nothing is written, and the run
+ *    reports the conflict.
  *  - **Unbind.** A bound project whose team is gone (or is no longer a
  *    project team) is unbound and its managed entry dropped. The project, its
  *    content and its slug stay.
@@ -53,8 +59,11 @@ export interface ProjectBindingCandidate {
  * The tool's say before a project is bound: true binds, false leaves the
  * project as it is (and the question is asked again on the next run). For a
  * tool that must prove more than the name, e.g. that the project is the one
- * its own records say carries this slug. It runs with the connection the
- * binding itself runs on; it must not write.
+ * its own records say carries this slug. It runs inside a transaction of its
+ * own on the connection the binding runs on (a savepoint, in a request), and
+ * it must not write. A guard that THROWS refuses that one project for this
+ * run: the error is logged and reported, the caller's write and the other
+ * projects go on. Write a guard to answer, and to catch its own read errors.
  */
 export type ProjectBindingGuard = (
   candidate: ProjectBindingCandidate,
@@ -72,12 +81,22 @@ export interface ProjectTeamsBinding {
 
 /** What one run changed. Empty arrays and `entries: 0` = nothing to do. */
 export interface ProjectBindingReport {
-  bound: Array<{ projectId: string; slug: string; hubTeamId: string }>;
+  bound: Array<{
+    projectId: string;
+    slug: string;
+    hubTeamId: string;
+    /**
+     * The role of an entry a person had written by hand for this team on
+     * this project, which the binding took over (it now holds the declared
+     * role). null = there was none.
+     */
+    replacedRole: ProjectRole | null;
+  }>;
   unbound: Array<{ projectId: string; hubTeamId: string }>;
   /** A bound project whose slug followed its team's new key. */
   renamed: Array<{ projectId: string; from: string | null; to: string }>;
-  /** A candidate the tool's guard refused. */
-  refused: Array<{ projectId: string; slug: string; hubTeamId: string }>;
+  /** A candidate the tool's guard refused; `error` is set when it threw instead of answering. */
+  refused: Array<{ projectId: string; slug: string; hubTeamId: string; error?: string }>;
   /**
    * A bound project whose slug could NOT follow its team's key because
    * another project of the workspace holds that slug. The binding stands (it
@@ -87,6 +106,20 @@ export interface ProjectBindingReport {
   /** How many managed entries were written or had their role put back. */
   entries: number;
 }
+
+/** Who ran the binding: a pass of the reconciler, a slug written through the routes, `ensure`, or the tool's own code. */
+export type ProjectBindingReason = 'hub_reconcile' | 'slug_write' | 'ensure' | 'tool';
+
+/**
+ * Audits and counts what one run changed (`HubOrgReconciler.recordBindings`).
+ * Every caller of `bindWorkspaceProjects` hands it its report once its own
+ * write is committed, so a binding is on record whoever made it.
+ */
+export type ProjectBindingRecorder = (
+  workspaceId: string,
+  report: ProjectBindingReport,
+  by: { reason: ProjectBindingReason; userId?: string | undefined }
+) => Promise<void>;
 
 export interface BindOptions {
   logger?: Logger | undefined;
@@ -187,8 +220,8 @@ async function readDrift(
  * Make the workspace's projects and their project teams agree. Runs on a
  * handle or inside a caller's transaction (each change is its own nested
  * transaction, so one conflicting row never undoes the others, nor the
- * caller's write). Never throws for a row it could not settle: the row is in
- * the report and the next run asks again.
+ * caller's write). Never throws for a row it could not settle, nor for a
+ * guard that throws: the row is in the report and the next run asks again.
  */
 export async function bindWorkspaceProjects(
   conn: DbConn,
@@ -242,11 +275,12 @@ export async function bindWorkspaceProjects(
       }
     }
 
-    // 2. Follow: a bound project's slug moves to its team's key. In two
-    // steps inside one transaction (every moving slug cleared, then each one
-    // set), so two teams that exchanged their keys, or a chain of renames,
-    // never meet the unique index half way.
-    const moves = actionable.filter(
+    // 2. Follow: a bound project's slug moves to its team's key. Which ones
+    // can move is decided BEFORE anything is written: a key held by a project
+    // that is not itself moving away in this run blocks the move, and a
+    // blocked project blocks whoever wants ITS name in turn. A blocked
+    // project is not written at all (no clear-and-restore, no `updated_at`).
+    const wanting = actionable.filter(
       (row) =>
         row.bound_hub_team_id !== null &&
         row.bound_team_id !== null &&
@@ -255,37 +289,82 @@ export async function bindWorkspaceProjects(
         row.bound_key !== row.slug &&
         !conflictIds.has(row.project_id)
     );
-    if (moves.length > 0) {
-      await (conn as Db).transaction(async (tx) => {
-        for (const row of moves) {
-          await tx.execute(
-            sql`UPDATE projects SET slug = NULL WHERE id = ${row.project_id} AND hub_team_id = ${row.bound_hub_team_id}`
-          );
-        }
-        for (const row of moves) {
+    if (wanting.length > 0) {
+      const holders = await conn
+        .select({ id: projects.id, slug: projects.slug })
+        .from(projects)
+        .where(
+          and(
+            eq(projects.workspaceId, workspaceId),
+            inArray(
+              projects.slug,
+              wanting.map((row) => row.bound_key!)
+            )
+          )
+        );
+      const holderOf = new Map(holders.map((h) => [h.slug!, h.id]));
+      const movable = new Map(wanting.map((row) => [row.project_id, row]));
+      for (let again = true; again;) {
+        again = false;
+        const claimed = new Set<string>();
+        for (const row of [...movable.values()]) {
           const key = row.bound_key!;
-          const moved = await setSlugIfFree(tx, row.project_id, row.bound_hub_team_id!, key);
-          if (moved) {
-            report.renamed.push({ projectId: row.project_id, from: row.slug, to: key });
-            changed = true;
-            continue;
+          const holder = holderOf.get(key);
+          const held = holder !== undefined && holder !== row.project_id && !movable.has(holder);
+          if (held || claimed.has(key)) {
+            movable.delete(row.project_id);
+            again = true;
+          } else {
+            claimed.add(key);
           }
-          // Another project of the workspace holds the name: the binding
-          // stands, the slug goes back where it was (or stays empty when that
-          // name was taken in this same run), and the next run asks again.
-          if (row.slug !== null) await setSlugIfFree(tx, row.project_id, row.bound_hub_team_id!, row.slug);
-          conflictIds.add(row.project_id);
-          report.conflicts.push({ projectId: row.project_id, slug: row.slug, key });
+        }
+      }
+      for (const row of wanting) {
+        if (movable.has(row.project_id)) continue;
+        const key = row.bound_key!;
+        conflictIds.add(row.project_id);
+        report.conflicts.push({ projectId: row.project_id, slug: row.slug, key });
+        // Said once per process for one project and one key: the conflict
+        // lasts until a person gives the name up, and every pass meets it.
+        if (firstTimeSaid(`${row.project_id}:${key}`)) {
           opts.logger?.warn(
             { workspaceId, projectId: row.project_id, slug: row.slug, key },
             'project binding: the bound project cannot take its team’s new key, another project of the workspace holds that slug'
           );
         }
-      });
+      }
+      if (movable.size > 0) {
+        // Two steps inside one transaction (every moving slug cleared, then
+        // each one set), so two teams that exchanged their keys, or a chain
+        // of renames, never meet the unique index half way. A name taken
+        // since the read undoes the whole move: nothing is left cleared, and
+        // the next run reads again.
+        try {
+          await (conn as Db).transaction(async (tx) => {
+            for (const row of movable.values()) {
+              await tx.execute(
+                sql`UPDATE projects SET slug = NULL WHERE id = ${row.project_id} AND hub_team_id = ${row.bound_hub_team_id}`
+              );
+            }
+            for (const row of movable.values()) {
+              const moved = await setSlugIfFree(tx, row.project_id, row.bound_hub_team_id!, row.bound_key!);
+              if (!moved) throw new MoveUndone();
+            }
+          });
+          for (const row of movable.values()) {
+            report.renamed.push({ projectId: row.project_id, from: row.slug, to: row.bound_key! });
+          }
+          changed = true;
+        } catch (cause) {
+          if (!(cause instanceof MoveUndone) && !isUniqueViolation(cause)) throw cause;
+          for (const row of movable.values()) conflictIds.add(row.project_id);
+        }
+      }
     }
 
-    // 3. Bind: an unbound project whose slug is a free project team's key.
-    let boundNow = 0;
+    // 3. Bind: an unbound project whose slug is a free project team's key,
+    // with its managed entry, in ONE transaction per project: bound and
+    // entered, or neither.
     for (const row of actionable) {
       if (row.bound_hub_team_id !== null || row.cand_team_id === null || row.cand_hub_team_id === null)
         continue;
@@ -297,14 +376,20 @@ export async function bindWorkspaceProjects(
         teamId: row.cand_team_id,
         hubTeamId: row.cand_hub_team_id
       };
-      if (binding.guard && !(await binding.guard(candidate, conn))) {
+      const verdict = await askGuard(conn, binding, candidate, opts.logger);
+      if (verdict !== true) {
         refusedIds.add(row.project_id);
-        report.refused.push({ projectId: row.project_id, slug: row.slug, hubTeamId: row.cand_hub_team_id });
+        report.refused.push({
+          projectId: row.project_id,
+          slug: row.slug,
+          hubTeamId: row.cand_hub_team_id,
+          ...(verdict === false ? {} : { error: verdict.error })
+        });
         continue;
       }
       try {
-        const updated = await (conn as Db).transaction(async (tx) =>
-          tx.execute(sql`
+        const done = await (conn as Db).transaction(async (tx) => {
+          const updated = await tx.execute(sql`
             UPDATE projects SET hub_team_id = ${row.cand_hub_team_id}, updated_at = now()
              WHERE id = ${row.project_id}
                AND hub_team_id IS NULL
@@ -317,11 +402,29 @@ export async function bindWorkspaceProjects(
                     AND t.project_key = projects.slug
                )
             RETURNING id
-          `)
-        );
-        if (updated.rows.length > 0) {
-          report.bound.push({ projectId: row.project_id, slug: row.slug, hubTeamId: row.cand_hub_team_id });
-          boundNow++;
+          `);
+          if (updated.rows.length === 0) return null;
+          // An entry a person wrote by hand for this very team: the binding
+          // takes it over, and the report keeps the role it had.
+          const prior = await tx.execute(
+            sql`SELECT role FROM project_teams WHERE project_id = ${row.project_id} AND team_id = ${row.cand_team_id} FOR UPDATE`
+          );
+          await tx.execute(sql`
+            INSERT INTO project_teams (project_id, team_id, role)
+            VALUES (${row.project_id}, ${row.cand_team_id}, ${binding.role})
+            ON CONFLICT (project_id, team_id) DO UPDATE SET role = excluded.role
+          `);
+          const [had] = prior.rows as Array<{ role: ProjectRole }>;
+          return { replacedRole: had?.role ?? null };
+        });
+        if (done) {
+          report.bound.push({
+            projectId: row.project_id,
+            slug: row.slug,
+            hubTeamId: row.cand_hub_team_id,
+            replacedRole: done.replacedRole
+          });
+          report.entries++;
           changed = true;
         }
       } catch (cause) {
@@ -331,13 +434,15 @@ export async function bindWorkspaceProjects(
       }
     }
 
-    // 4. The managed entries of every bound project of the scope, written or
-    // put back at the declared role, in one statement.
-    const needsEntry =
-      boundNow > 0 ||
-      actionable.some(
-        (row) => row.bound_team_id !== null && row.bound_kind === 'project' && row.entry_role !== binding.role
-      );
+    // 4. The managed entry of a project bound BEFORE this run, put back when
+    // it was deleted or its role changed behind the routes (or the declared
+    // role changed), in one statement. Each project row is locked for the
+    // statement (`FOR SHARE`): an unbind running at the same moment either
+    // waits and then drops the entry written here, or finished first and the
+    // project is no longer read as bound.
+    const needsEntry = actionable.some(
+      (row) => row.bound_team_id !== null && row.bound_kind === 'project' && row.entry_role !== binding.role
+    );
     if (needsEntry) {
       const only = opts.projectId ? sql`AND p.id = ${opts.projectId}` : sql``;
       const written = await conn.execute(sql`
@@ -350,6 +455,7 @@ export async function bindWorkspaceProjects(
          WHERE p.workspace_id = ${workspaceId}
            AND p.hub_team_id IS NOT NULL
            ${only}
+           FOR SHARE OF p
         ON CONFLICT (project_id, team_id) DO UPDATE SET role = excluded.role
           WHERE project_teams.role <> excluded.role
         RETURNING id
@@ -360,6 +466,44 @@ export async function bindWorkspaceProjects(
     if (!changed) break;
   }
   return report;
+}
+
+/** Thrown inside the follow's transaction to undo a move whose name was taken since the read. */
+class MoveUndone extends Error {}
+
+/** The conflicts already said in this process, so one that lasts is logged once and not at every pass. */
+const saidConflicts = new Set<string>();
+function firstTimeSaid(key: string): boolean {
+  if (saidConflicts.has(key)) return false;
+  if (saidConflicts.size >= 2_000) saidConflicts.clear();
+  saidConflicts.add(key);
+  return true;
+}
+
+/**
+ * Ask the tool's guard about one candidate. true or false is its answer. A
+ * guard that throws is a refusal of THIS project, with the error kept for the
+ * report: it runs in a transaction of its own (a savepoint when the binding
+ * runs inside a request's write), so a failed read in it undoes nothing of
+ * the caller's and never aborts the caller's transaction.
+ */
+async function askGuard(
+  conn: DbConn,
+  binding: ProjectTeamsBinding,
+  candidate: ProjectBindingCandidate,
+  logger: Logger | undefined
+): Promise<true | false | { error: string }> {
+  if (!binding.guard) return true;
+  const guard = binding.guard;
+  try {
+    return (await (conn as Db).transaction(async (tx) => guard(candidate, tx))) === true;
+  } catch (err) {
+    logger?.error(
+      { err, workspaceId: candidate.workspaceId, projectId: candidate.projectId, slug: candidate.slug },
+      'project binding: the tool’s guard threw, so this project is not bound in this run; the others go on'
+    );
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 /** Set a bound project's slug when no other project of its workspace holds it. False = the name is taken. */

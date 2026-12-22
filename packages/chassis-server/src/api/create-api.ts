@@ -85,7 +85,7 @@ import { registerSsoLogoutRoutes } from './index.js';
 import { registerMemberRoutes } from './index.js';
 import { demoSessionJudge, demoSignInOn, registerDemoPassRoutes } from './index.js';
 import { registerProjectRoutes } from './index.js';
-import type { ProjectTeamsBinding } from '../projects/binding.js';
+import type { ProjectBindingRecorder, ProjectTeamsBinding } from '../projects/binding.js';
 import { registerTeamRoutes } from './index.js';
 import { registerWebhookRoutes } from './webhooks.js';
 import { registerConnectionRoutes } from './connections.js';
@@ -302,6 +302,8 @@ export interface ApiDeps<
   projectTeams: ProjectTeamsBinding | null;
   /** Cloud only: `ensure`'s forced pass of the caller's own reconcile, throttled by boot. undefined on oss. */
   refreshCallerProjects?: ((userId: string) => Promise<void>) | undefined;
+  /** Cloud only: audits and counts a binding made inside a request (the reconciler's own recorder). undefined on oss. */
+  recordProjectBindings?: ProjectBindingRecorder | undefined;
   /**
    * Cloud edition only: the reconciler's cached, single-flight, throttled
    * pass (`reconcile(userId)`, the live gate's own call), run by the
@@ -1460,6 +1462,7 @@ export function createApiApp<
     projectTeams: deps.projectTeams,
     hubManageUrl: hubManaged?.manageUrl,
     refreshCaller: deps.refreshCallerProjects,
+    recordBindings: deps.recordProjectBindings,
     logger
   });
   registerAuditRoutes(api, db);

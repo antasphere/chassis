@@ -5,6 +5,7 @@ import type { Logger } from '../logger.js';
 import {
   bindWorkspaceProjects,
   type ProjectBindingCandidate,
+  type ProjectBindingRecorder,
   type ProjectBindingReport,
   type ProjectTeamsBinding
 } from './binding.js';
@@ -105,6 +106,9 @@ export interface ToolProjects {
    * calls right after it wrote a project's slug ITSELF (the chassis routes do
    * it on their own). Does nothing, and says so with an empty report, on a
    * tool that binds nothing and in a workspace the hub does not manage.
+   * What it changed is audited and counted at once, like any binding: when
+   * you pass your own transaction as `conn`, make this its last statement,
+   * since an audit line written for a write you then roll back would stay.
    */
   bind(workspaceId: string, opts?: { projectId?: string; conn?: DbConn }): Promise<ProjectBindingReport>;
 }
@@ -113,6 +117,8 @@ export function createToolProjects(deps: {
   db: Db;
   binding: ProjectTeamsBinding | null;
   logger: Logger;
+  /** Cloud only: audits and counts what a run changed (the reconciler's recorder). */
+  record?: ProjectBindingRecorder | undefined;
 }): ToolProjects {
   return {
     binding: deps.binding,
@@ -121,10 +127,12 @@ export function createToolProjects(deps: {
       if (deps.binding === null) {
         return { bound: [], unbound: [], renamed: [], refused: [], conflicts: [], entries: 0 };
       }
-      return bindWorkspaceProjects(opts.conn ?? deps.db, workspaceId, deps.binding, {
+      const report = await bindWorkspaceProjects(opts.conn ?? deps.db, workspaceId, deps.binding, {
         ...(opts.projectId ? { projectId: opts.projectId } : {}),
         logger: deps.logger
       });
+      await deps.record?.(workspaceId, report, { reason: 'tool' });
+      return report;
     }
   };
 }

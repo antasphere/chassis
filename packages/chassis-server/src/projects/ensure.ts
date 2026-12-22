@@ -4,7 +4,7 @@ import { projects, type Db } from '@antasphere/chassis-db';
 import type { Logger } from '../logger.js';
 import type { WebhookEmitter } from '../webhooks/service.js';
 import { projectRole } from './access.js';
-import { bindWorkspaceProjects, type ProjectTeamsBinding } from './binding.js';
+import { bindWorkspaceProjects, type ProjectBindingReport, type ProjectTeamsBinding } from './binding.js';
 
 /**
  * ENSURE: the project of a slug, for one caller (chassis 2.3.0). The one act
@@ -30,7 +30,14 @@ import { bindWorkspaceProjects, type ProjectTeamsBinding } from './binding.js';
  * Two callers at once make one project: the unique index on the slug settles
  * it, and the loser answers the winner's project as `found`.
  */
-export type EnsureOutcome = { kind: 'found' | 'created'; projectId: string } | { kind: 'none' };
+export type EnsureOutcome = ({ kind: 'found' | 'created'; projectId: string } | { kind: 'none' }) & {
+  /**
+   * What the binding changed on the way, already committed, for the caller
+   * to audit and count (`ProjectBindingRecorder`). A `none` may carry one: an
+   * existing project was bound and the caller still does not read it.
+   */
+  bindings: ProjectBindingReport[];
+};
 
 interface EnsureDeps {
   webhooks: WebhookEmitter;
@@ -55,17 +62,17 @@ export async function ensureProject(
   binding: ProjectTeamsBinding | null,
   deps: EnsureDeps
 ): Promise<EnsureOutcome> {
-  if (principal.origin === 'guest') return { kind: 'none' };
+  if (principal.origin === 'guest') return { kind: 'none', bindings: [] };
 
   const existing = await findBySlug(db, principal.workspaceId, slug);
-  if (existing) return answerExisting(db, principal, existing, binding, deps);
+  if (existing) return answerExisting(db, principal, existing, slug, binding, deps);
 
-  if (!binding?.createOnDemand) return { kind: 'none' };
+  if (!binding?.createOnDemand) return { kind: 'none', bindings: [] };
   const team = await findProjectTeam(db, principal, slug);
-  if (!team) return { kind: 'none' };
+  if (!team) return { kind: 'none', bindings: [] };
 
   try {
-    const projectId = await db.transaction(async (tx) => {
+    const made = await db.transaction(async (tx) => {
       const [project] = await tx
         .insert(projects)
         .values({
@@ -75,7 +82,7 @@ export async function ensureProject(
           createdBy: principal.userId
         })
         .returning({ id: projects.id });
-      await bindWorkspaceProjects(tx, principal.workspaceId, binding, {
+      const report = await bindWorkspaceProjects(tx, principal.workspaceId, binding, {
         projectId: project!.id,
         logger: deps.logger
       });
@@ -97,15 +104,17 @@ export async function ensureProject(
           createdBy: principal.userId
         }
       });
-      return project!.id;
+      return { projectId: project!.id, report };
     });
-    return { kind: 'created', projectId };
+    return { kind: 'created', projectId: made.projectId, bindings: [made.report] };
   } catch (cause) {
-    if (cause instanceof NotBound) return { kind: 'none' };
+    if (cause instanceof NotBound) return { kind: 'none', bindings: [] };
     if (!isUniqueViolation(cause)) throw cause;
     // Another caller made it a moment ago: answer theirs.
     const winner = await findBySlug(db, principal.workspaceId, slug);
-    return winner ? answerExisting(db, principal, winner, binding, deps) : { kind: 'none' };
+    return winner
+      ? answerExisting(db, principal, winner, slug, binding, deps)
+      : { kind: 'none', bindings: [] };
   }
 }
 
@@ -122,15 +131,23 @@ async function answerExisting(
   db: Db,
   principal: Principal,
   projectId: string,
+  slug: string,
   binding: ProjectTeamsBinding | null,
   deps: EnsureDeps
 ): Promise<EnsureOutcome> {
+  const bindings: ProjectBindingReport[] = [];
   if (binding !== null && principal.accountRef) {
-    await bindWorkspaceProjects(db, principal.workspaceId, binding, { projectId, logger: deps.logger });
+    bindings.push(
+      await bindWorkspaceProjects(db, principal.workspaceId, binding, { projectId, logger: deps.logger })
+    );
+    // The binding may have moved this project's slug to its team's new key
+    // (a rename mirrored a moment ago): the project no longer carries the
+    // slug asked for, and is not the answer to it.
+    if ((await findBySlug(db, principal.workspaceId, slug)) !== projectId) return { kind: 'none', bindings };
   }
   return (await projectRole(db, principal, projectId)) === null
-    ? { kind: 'none' }
-    : { kind: 'found', projectId };
+    ? { kind: 'none', bindings }
+    : { kind: 'found', projectId, bindings };
 }
 
 /**
