@@ -74,11 +74,14 @@ import {
 } from '../schemas/demo-passes.js';
 import {
   projectCreateSchema,
+  projectEnsureResultSchema,
+  projectEnsureSchema,
   projectMemberAddSchema,
   projectMemberParamsSchema,
   projectMemberRoleSchema,
   projectMemberSchema,
   projectMembersListSchema,
+  projectParamsSchema,
   projectPersonMemberSchema,
   projectSchema,
   projectsListQuerySchema,
@@ -454,6 +457,8 @@ export const memberChangeEmailLinkRoute = createRoute({
 // Project membership is LOCAL to the tool on both editions: these routes are
 // never under the hub-managed gate.
 
+// `{id}` names the project by its id OR its slug on every route below
+// (chassis 2.3.0): the server resolves the slug inside the request's workspace.
 const projectErrors = {
   400: errorResponses[400],
   401: errorResponses[401],
@@ -461,6 +466,10 @@ const projectErrors = {
   404: errorResponses[404]
 } as const;
 const projectArchived409 = jsonBody(apiErrorSchema, 'The project is archived (project_archived)');
+const projectTeamManaged403 = jsonBody(
+  apiErrorSchema,
+  'guest_forbidden, insufficient_project_role, or managed_by_hub (the entry of the project’s own team, bound from the hub)'
+);
 
 export const projectsListRoute = createRoute({
   method: 'get',
@@ -486,8 +495,31 @@ export const projectCreateRoute = createRoute({
     201: jsonBody(projectSchema, 'The created project'),
     400: errorResponses[400],
     401: errorResponses[401],
+    403: jsonBody(
+      apiErrorSchema,
+      'guest_forbidden, or slug_restricted (a slug set by hand in a hub-managed workspace is an owner’s or an admin’s)'
+    ),
+    409: jsonBody(apiErrorSchema, 'slug_taken, or idempotency conflict')
+  }
+});
+
+export const projectEnsureRoute = createRoute({
+  method: 'post',
+  path: '/projects/ensure',
+  tags: ['projects'],
+  summary:
+    'The project of a slug: answered as it is, or created and bound to its project team first when the tool creates projects on demand',
+  request: { body: jsonRequestBody(projectEnsureSchema, 'The slug') },
+  responses: {
+    200: jsonBody(projectEnsureResultSchema, 'The project, already there'),
+    201: jsonBody(projectEnsureResultSchema, 'The project, created by this call and bound to its team'),
+    400: errorResponses[400],
+    401: errorResponses[401],
     403: errorResponses[403],
-    409: jsonBody(apiErrorSchema, 'Idempotency conflict')
+    404: jsonBody(
+      apiErrorSchema,
+      'No project of this slug the caller can read, and none to create (no project team of this key the caller may act through, or a tool that does not create on demand)'
+    )
   }
 });
 
@@ -496,7 +528,7 @@ export const projectGetRoute = createRoute({
   path: '/projects/{id}',
   tags: ['projects'],
   summary: "Read a project, with the caller's own role on it",
-  request: { params: uuidParams },
+  request: { params: projectParamsSchema },
   responses: { 200: jsonBody(projectSchema, 'The project'), ...projectErrors }
 });
 
@@ -504,12 +536,16 @@ export const projectUpdateRoute = createRoute({
   method: 'patch',
   path: '/projects/{id}',
   tags: ['projects'],
-  summary: "Change a project's name, description or metadata (manager)",
-  request: { params: uuidParams, body: jsonRequestBody(projectUpdateSchema, 'Fields to change') },
+  summary: "Change a project's name, slug, description or metadata (manager)",
+  request: { params: projectParamsSchema, body: jsonRequestBody(projectUpdateSchema, 'Fields to change') },
   responses: {
     200: jsonBody(projectSchema, 'The project as it now is'),
     ...projectErrors,
-    409: projectArchived409
+    403: jsonBody(
+      apiErrorSchema,
+      'guest_forbidden, insufficient_project_role, slug_restricted, or managed_by_hub (the slug of a project bound to its team at the hub)'
+    ),
+    409: jsonBody(apiErrorSchema, 'project_archived, or slug_taken')
   }
 });
 
@@ -518,7 +554,7 @@ export const projectArchiveRoute = createRoute({
   path: '/projects/{id}/archive',
   tags: ['projects'],
   summary: 'Archive a project: out of the default list and read-only (manager). A project is never deleted',
-  request: { params: uuidParams },
+  request: { params: projectParamsSchema },
   responses: {
     200: jsonBody(projectSchema, 'The archived project'),
     ...projectErrors,
@@ -531,7 +567,7 @@ export const projectUnarchiveRoute = createRoute({
   path: '/projects/{id}/unarchive',
   tags: ['projects'],
   summary: 'Bring an archived project back (manager)',
-  request: { params: uuidParams },
+  request: { params: projectParamsSchema },
   responses: {
     200: jsonBody(projectSchema, 'The project, live again'),
     ...projectErrors,
@@ -544,7 +580,7 @@ export const projectMembersListRoute = createRoute({
   path: '/projects/{id}/members',
   tags: ['projects'],
   summary: "List a project's members and their roles (cursor-paginated)",
-  request: { params: uuidParams, query: cursorPageQuerySchema },
+  request: { params: projectParamsSchema, query: cursorPageQuerySchema },
   responses: { 200: jsonBody(projectMembersListSchema, 'Members, newest first'), ...projectErrors }
 });
 
@@ -555,7 +591,7 @@ export const projectMemberAddRoute = createRoute({
   summary:
     "Add one of the workspace's own active members (by user id or email) or one of its teams (by id) to a project (manager)",
   request: {
-    params: uuidParams,
+    params: projectParamsSchema,
     body: jsonRequestBody(projectMemberAddSchema, 'Who, and with which role'),
     headers: idempotencyHeaders
   },
@@ -609,6 +645,7 @@ export const projectTeamRoleRoute = createRoute({
   responses: {
     200: jsonBody(projectTeamMemberSchema, 'The team entry as it now is'),
     ...projectErrors,
+    403: projectTeamManaged403,
     409: projectArchived409
   }
 });
@@ -622,6 +659,7 @@ export const projectTeamRemoveRoute = createRoute({
   responses: {
     200: jsonBody(projectTeamMemberSchema, 'The removed team entry (final snapshot)'),
     ...projectErrors,
+    403: projectTeamManaged403,
     409: projectArchived409
   }
 });

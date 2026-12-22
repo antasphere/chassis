@@ -135,6 +135,19 @@ export interface FakeHubTool {
 /** The hub's scope for `POST /api/v1/sso/connect-token` (PRDCT-3774, ADR 028). */
 export const SSO_CONNECT_SCOPE = 'sso:connect';
 
+/**
+ * One team as the fake hub serves it. `kind` and `projectKey` (chassis 2.3.0)
+ * are served only when given: a fixture without them stands for a hub that
+ * predates project teams.
+ */
+export interface FakeHubTeam {
+  id: string;
+  slug: string;
+  name: string;
+  kind?: 'team' | 'project' | undefined;
+  projectKey?: string | null | undefined;
+}
+
 /** One entry of a user's org registry (what GET /orgs serves). */
 export interface HubOrgEntry {
   name: string | null;
@@ -142,7 +155,7 @@ export interface HubOrgEntry {
   status?: 'active' | 'suspended' | undefined;
   isDefault?: boolean | undefined;
   /** The caller's own teams in this org (served as the entry's `teams`; none when absent). */
-  teams?: Array<{ id: string; slug: string; name: string }> | undefined;
+  teams?: FakeHubTeam[] | undefined;
 }
 
 interface HubKey {
@@ -223,7 +236,7 @@ export class FakeHub {
    * every team a member sits in), so a suite that seats teams through
    * `setUserOrg` alone never sees them swept by the team-list read.
    */
-  private readonly orgTeamRegistry = new Map<string, Array<{ id: string; slug: string; name: string }>>();
+  private readonly orgTeamRegistry = new Map<string, FakeHubTeam[]>();
   /** sub → the orgs that do NOT open the tool to them (GET /orgs' top-level `denied`). */
   private readonly userDenied = new Map<string, Array<{ id: string; name: string }>>();
   /** The catalogue GET /me/apps serves (PRDCT-3493): the registry's tools, in order, with their descriptor. */
@@ -477,7 +490,7 @@ export class FakeHub {
   }
 
   /** The organization's whole team list, as GET /teams serves it. */
-  setOrgTeams(orgId: string, teams: Array<{ id: string; slug: string; name: string }>): void {
+  setOrgTeams(orgId: string, teams: FakeHubTeam[]): void {
     this.orgTeamRegistry.set(orgId, teams);
   }
 
@@ -1305,7 +1318,7 @@ export class FakeHub {
     }
     let all = this.orgTeamRegistry.get(orgId);
     if (!all) {
-      const union = new Map<string, { id: string; slug: string; name: string }>();
+      const union = new Map<string, FakeHubTeam>();
       for (const orgs of this.userOrgs.values()) {
         for (const team of orgs.get(orgId)?.teams ?? []) if (!union.has(team.id)) union.set(team.id, team);
       }
@@ -1324,6 +1337,10 @@ export class FakeHub {
         id: team.id,
         slug: team.slug,
         name: team.name,
+        // The kind and the key ride only when the fixture gave them: a team
+        // without them is served as a hub that predates kinds serves it.
+        ...(team.kind !== undefined ? { kind: team.kind } : {}),
+        ...(team.projectKey !== undefined ? { projectKey: team.projectKey } : {}),
         membersCount: 0,
         isMember: false,
         createdAt: stamp,

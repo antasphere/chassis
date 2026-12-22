@@ -5,6 +5,11 @@ import type { AuditService } from '../audit/service.js';
 import type { Logger } from '../logger.js';
 import { deleteMembershipGrants, type BoundMembershipRemoval } from '../members/removal.js';
 import { projectOrgMembership, projectOrgTeams, projectTeamSeats } from './hub-projection.js';
+import {
+  bindWorkspaceProjects,
+  isEmptyBindingReport,
+  type ProjectTeamsBinding
+} from '../projects/binding.js';
 import type { HubDeniedOrg, HubUserClient, LoginAccessToken } from './hub-user-client.js';
 
 /**
@@ -131,6 +136,13 @@ export interface HubOrgReconcilerDeps {
   dials: HubFederationDials;
   /** The tool's half of a removal (the `membershipRemoval` slot), run in the sweep's transaction. */
   onMembershipRemoval?: BoundMembershipRemoval | undefined;
+  /**
+   * The tool's `projectTeams` slot, resolved (chassis 2.3.0): after a pass
+   * mirrored an organization's teams, the workspace's projects are bound to
+   * their project teams (`projects/binding.ts`). null or absent = the tool
+   * binds nothing, and the pass ends where it did before.
+   */
+  projectTeams?: ProjectTeamsBinding | null | undefined;
   /** Test seam. */
   now?: () => number;
 }
@@ -148,6 +160,7 @@ export class HubOrgReconciler {
   readonly promMetrics: Counter[];
   private readonly passes: Counter;
   private readonly orgTeamsRefreshes: Counter;
+  private readonly projectBindings: Counter;
 
   constructor(private readonly deps: HubOrgReconcilerDeps) {
     this.now = deps.now ?? Date.now;
@@ -166,7 +179,13 @@ export class HubOrgReconciler {
       labelNames: ['outcome'] as const,
       registers: []
     });
-    this.promMetrics = [this.passes, this.orgTeamsRefreshes];
+    this.projectBindings = new Counter({
+      name: 'hub_project_bindings_total',
+      help: 'Projects bound to, unbound from, or renamed after their project team by the reconcile',
+      labelNames: ['change'] as const,
+      registers: []
+    });
+    this.promMetrics = [this.passes, this.orgTeamsRefreshes, this.projectBindings];
   }
 
   /**
@@ -377,6 +396,9 @@ export class HubOrgReconciler {
             });
             // Then the org's whole team list, when it is due (never fails the pass).
             await this.refreshOrgTeams(localUserId, org.id, projected.workspaceId, login !== undefined);
+            // Then the binding, on the teams as the two steps above left
+            // them: one read when nothing moved (never fails the pass).
+            await this.bindProjects(projected.workspaceId, org.id);
           }
           // Org-level suspension is LOCALLY MATERIALIZED truth: the gate
           // (and guests' requests — the accepted staleness bound) read this
@@ -526,6 +548,70 @@ export class HubOrgReconciler {
         { hubOrgId, outcome },
         'hub reconcile: the org’s team list could not be read — keeping the previous one'
       );
+    }
+  }
+
+  /**
+   * Bind the workspace's projects to their project teams (chassis 2.3.0,
+   * `projects/binding.ts`): the step that turns the mirrored teams into
+   * access. A refinement of a pass whose team mirror already ran: it never
+   * throws and never fails the pass, and each change is audited as the
+   * system's own (`principal: null`, like the sweep's deactivation).
+   */
+  private async bindProjects(workspaceId: string, hubOrgId: string): Promise<void> {
+    const binding = this.deps.projectTeams;
+    if (!binding) return;
+    try {
+      const report = await bindWorkspaceProjects(this.deps.db, workspaceId, binding, {
+        logger: this.deps.logger
+      });
+      if (isEmptyBindingReport(report)) return;
+      this.projectBindings.inc({ change: 'bound' }, report.bound.length);
+      this.projectBindings.inc({ change: 'unbound' }, report.unbound.length);
+      this.projectBindings.inc({ change: 'renamed' }, report.renamed.length);
+      for (const row of report.bound) {
+        await this.deps.audit.write({
+          workspaceId,
+          principal: null,
+          action: 'project.team_bind',
+          resourceType: 'project',
+          resourceId: row.projectId,
+          metadata: { reason: 'hub_reconcile', slug: row.slug, hubTeamId: row.hubTeamId, role: binding.role }
+        });
+      }
+      for (const row of report.unbound) {
+        await this.deps.audit.write({
+          workspaceId,
+          principal: null,
+          action: 'project.team_unbind',
+          resourceType: 'project',
+          resourceId: row.projectId,
+          metadata: { reason: 'hub_reconcile', hubTeamId: row.hubTeamId }
+        });
+      }
+      for (const row of report.renamed) {
+        await this.deps.audit.write({
+          workspaceId,
+          principal: null,
+          action: 'project.slug_follow',
+          resourceType: 'project',
+          resourceId: row.projectId,
+          metadata: { reason: 'hub_reconcile', from: row.from, to: row.to }
+        });
+      }
+      this.deps.logger.info(
+        {
+          hubOrgId,
+          workspaceId,
+          bound: report.bound.length,
+          unbound: report.unbound.length,
+          renamed: report.renamed.length,
+          entries: report.entries
+        },
+        'hub reconcile: the workspace’s projects were bound to their project teams'
+      );
+    } catch (err) {
+      this.deps.logger.warn({ err, hubOrgId, workspaceId }, 'hub reconcile: binding the projects failed');
     }
   }
 

@@ -30,6 +30,8 @@ import { HubLogoutService } from './identity/index.js';
 import { hubApiResource, HubUserClient } from './identity/index.js';
 import { buildHubScopes, HubRequests } from './identity/index.js';
 import { DEFAULT_FEDERATION_DIALS, HubOrgReconciler, type HubFederationDials } from './identity/index.js';
+import { pruneOversized } from './identity/hub-reconcile.js';
+import { createToolProjects, resolveProjectTeams } from './projects/index.js';
 import { OauthJwtVerifier } from './identity/index.js';
 import { preflightSigningKey } from './identity/index.js';
 import { mcpRoutes } from './mcp/index.js';
@@ -761,6 +763,12 @@ async function assemblePlatform<
           loginTimeoutMs: hubDials.tokenTimeoutMs
         })
       : undefined;
+  // The project teams slot (chassis 2.3.0), resolved ONCE: the reconciler, the
+  // project routes and the services' `core.projects` all read this value.
+  const projectTeams =
+    overrides.projectTeams !== undefined
+      ? resolveProjectTeams<unknown>(overrides.projectTeams, () => domainRef.current)
+      : resolveProjectTeams(tool.projectTeams, () => domainRef.current);
   const hubReconciler =
     hub && hubGrant && hubUserClient
       ? new HubOrgReconciler({
@@ -769,6 +777,7 @@ async function assemblePlatform<
           audit,
           logger,
           dials: hubDials,
+          projectTeams,
           onMembershipRemoval: bindMembershipRemoval(tool.membershipRemoval, { webhooks }),
           ...(overrides.hubNow ? { now: overrides.hubNow } : {})
         })
@@ -1035,6 +1044,7 @@ async function assemblePlatform<
     },
     siblings,
     hub: hubRequests,
+    projects: createToolProjects({ db: db.db, binding: projectTeams, logger }),
     overrides: overrides.tool
   };
   const domain = tool.services(serviceCore);
@@ -1093,6 +1103,13 @@ async function assemblePlatform<
             manageUrl: hub.issuerUrl
           }
         : undefined,
+    // The project teams slot, resolved (chassis 2.3.0). On cloud, `ensure`'s
+    // second look forces the caller's own reconcile, at most once per person
+    // per five seconds per replica: a project team made a moment ago at the
+    // hub is mirrored before the answer, and a loop of misses cannot make the
+    // tool call the hub in a loop.
+    projectTeams,
+    refreshCallerProjects: hubReconciler ? throttledRefresh(hubReconciler) : undefined,
     // Cloud only: the refusal page's hint (/me.hubDenied), read from the
     // reconciler's memory of the last definitive hub list. undefined on oss.
     hubDeniedOrgs: hubReconciler ? (userId) => hubReconciler.deniedOrgs(userId) : undefined,
@@ -1484,4 +1501,23 @@ export async function releasePlatform<
     await jobs?.stop().catch((err: unknown) => logger.warn({ err }, 'release: pg-boss did not stop cleanly'));
     await db.pool.end().catch(() => {});
   }
+}
+
+/**
+ * `ensure`'s second look (chassis 2.3.0): one forced pass of the caller's own
+ * reconcile, at most once per person per five seconds on this replica. The
+ * pass itself never throws (it answers its outcome); a caller inside the
+ * window gets no pass and reads the rows the last one left.
+ */
+function throttledRefresh(reconciler: HubOrgReconciler): (userId: string) => Promise<void> {
+  const last = new Map<string, number>();
+  const WINDOW_MS = 5_000;
+  return async (userId) => {
+    const now = Date.now();
+    const at = last.get(userId);
+    if (at !== undefined && now - at < WINDOW_MS) return;
+    pruneOversized(last, (value) => now - value >= WINDOW_MS);
+    last.set(userId, now);
+    await reconciler.forceReconcile(userId);
+  };
 }

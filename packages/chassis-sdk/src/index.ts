@@ -40,6 +40,7 @@ import type {
   OnboardingDismissed,
   Project,
   ProjectCreate,
+  ProjectEnsureResult,
   ProjectMember,
   ProjectMemberAdd,
   ProjectMembersList,
@@ -528,6 +529,9 @@ export class ChassisClient<TScope extends string> {
   // roles (viewer, editor, manager). A project the caller cannot read answers
   // 404; an archived one answers 409 `project_archived` to every change but
   // `unarchiveProject`. A project is never deleted.
+  //
+  // Every `id` below takes the project's id OR its slug (chassis 2.3.0): the
+  // server tells them apart by shape, a slug is never shaped like an id.
 
   /** The caller's projects (every project for a workspace owner or admin). `archived`: `false` by default. */
   projects(params: ListParams & { archived?: ProjectsArchivedFilter } = {}): Promise<ProjectsList> {
@@ -541,6 +545,27 @@ export class ChassisClient<TScope extends string> {
 
   project(id: string): Promise<Project> {
     return this.request('GET', `/projects/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * The project a reference names, an id or a slug: the one resolver a tool's
+   * own commands use before they call the tool's routes with `project.id`.
+   * The same read as `project`, under the name that says what it is for; a
+   * reference that names nothing the caller reads answers 404.
+   */
+  resolveProject(ref: string): Promise<Project> {
+    return this.project(ref);
+  }
+
+  /**
+   * The project of a slug, created when it is missing and the tool allows it
+   * (`projectTeams.createOnDemand`, from the slug's project team at the hub,
+   * for who sits in that team or runs the workspace). `created` says which.
+   * 404 when there is no such project and none may be made for the caller.
+   * Safe to repeat: two callers at once get the same project.
+   */
+  ensureProject(slug: string): Promise<ProjectEnsureResult> {
+    return this.request('POST', '/projects/ensure', { slug });
   }
 
   updateProject(id: string, patch: ProjectUpdate): Promise<Project> {

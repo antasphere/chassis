@@ -61,6 +61,7 @@ const INVOKERS: Record<string, (c: Client) => Promise<unknown>> = {
     c.createMemberChangeEmailLink(SAMPLE_ID, { newEmail: 'a@b.co' }),
   'GET /projects': (c) => c.projects(),
   'POST /projects': (c) => c.createProject({ name: 'P' }),
+  'POST /projects/ensure': (c) => c.ensureProject('acme'),
   'GET /projects/{id}': (c) => c.project(SAMPLE_ID),
   'PATCH /projects/{id}': (c) => c.updateProject(SAMPLE_ID, { name: 'P' }),
   'POST /projects/{id}/archive': (c) => c.archiveProject(SAMPLE_ID),

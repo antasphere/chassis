@@ -109,6 +109,8 @@ type TeamRow = {
   slug: string;
   name: string;
   hubTeamId: string | null;
+  kind: 'team' | 'project';
+  projectKey: string | null;
   membersCount: number;
   isMember: boolean;
   createdAt: Date;
@@ -122,6 +124,8 @@ const teamToWire = (t: TeamRow) => ({
   membersCount: Number(t.membersCount),
   isMember: Boolean(t.isMember),
   hubTeamId: t.hubTeamId,
+  kind: t.kind,
+  projectKey: t.projectKey,
   createdAt: t.createdAt.toISOString(),
   updatedAt: t.updatedAt.toISOString()
 });
@@ -155,6 +159,8 @@ const teamColumns = (principal: Principal) => ({
   slug: workspaceTeams.slug,
   name: workspaceTeams.name,
   hubTeamId: workspaceTeams.hubTeamId,
+  kind: workspaceTeams.kind,
+  projectKey: workspaceTeams.projectKey,
   membersCount: sql<number>`(SELECT count(*)::int FROM "workspace_team_members" "wtm_count" WHERE "wtm_count"."team_id" = "workspace_teams"."id")`,
   isMember: sql<boolean>`EXISTS (SELECT 1 FROM "workspace_team_members" "wtm_me" INNER JOIN "workspace_members" "wm_me" ON "wm_me"."id" = "wtm_me"."member_id" WHERE "wtm_me"."team_id" = "workspace_teams"."id" AND "wm_me"."user_id" = ${principal.userId} AND "wm_me"."workspace_id" = ${principal.workspaceId})`,
   createdAt: workspaceTeams.createdAt,

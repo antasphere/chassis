@@ -55,14 +55,24 @@ export interface ScopeAllowlistOptions<S extends string> {
  * stays closed.
  */
 const PROJECT_ID = '[0-9a-fA-F-]{36}';
-const PROJECT_RE = new RegExp(`^/api/v1/projects/${PROJECT_ID}$`);
-const PROJECT_ARCHIVE_RE = new RegExp(`^/api/v1/projects/${PROJECT_ID}/(?:archive|unarchive)$`);
-const PROJECT_MEMBERS_RE = new RegExp(`^/api/v1/projects/${PROJECT_ID}/members$`);
-const PROJECT_MEMBER_RE = new RegExp(`^/api/v1/projects/${PROJECT_ID}/members/[^/]+$`);
-const PROJECT_TEAM_RE = new RegExp(`^/api/v1/projects/${PROJECT_ID}/teams/${PROJECT_ID}$`);
+/**
+ * `{id}` of a project route: the project's id OR its slug (chassis 2.3.0).
+ * One segment of letters, digits and dashes, 60 at most: the shape, never the
+ * meaning, which the route's own schema judges (`projectRefSchema`).
+ */
+const PROJECT_REF = '[0-9a-zA-Z-]{1,60}';
+const PROJECT_RE = new RegExp(`^/api/v1/projects/${PROJECT_REF}$`);
+const PROJECT_ARCHIVE_RE = new RegExp(`^/api/v1/projects/${PROJECT_REF}/(?:archive|unarchive)$`);
+const PROJECT_MEMBERS_RE = new RegExp(`^/api/v1/projects/${PROJECT_REF}/members$`);
+const PROJECT_MEMBER_RE = new RegExp(`^/api/v1/projects/${PROJECT_REF}/members/[^/]+$`);
+const PROJECT_TEAM_RE = new RegExp(`^/api/v1/projects/${PROJECT_REF}/teams/${PROJECT_ID}$`);
 
 function projectAccess(path: string, method: string): 'read' | 'write' | null {
   if (path === '/api/v1/projects') return method === 'GET' ? 'read' : method === 'POST' ? 'write' : null;
+  // POST only, and before the `{id}` shapes: `ensure` is a word a slug could
+  // spell, so every other method on this path falls through to them and a
+  // project of that slug is read and changed like any other.
+  if (path === '/api/v1/projects/ensure' && method === 'POST') return 'write';
   if (PROJECT_RE.test(path)) return method === 'GET' ? 'read' : method === 'PATCH' ? 'write' : null;
   if (PROJECT_ARCHIVE_RE.test(path)) return method === 'POST' ? 'write' : null;
   if (PROJECT_MEMBERS_RE.test(path)) return method === 'GET' ? 'read' : method === 'POST' ? 'write' : null;

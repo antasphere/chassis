@@ -51,6 +51,7 @@ import type {
   ToolSiblings
 } from './connections/index.js';
 import type { PlatformRegistry } from './platform/registry.js';
+import type { ProjectTeamsDeclaration, ToolProjects } from './projects/declaration.js';
 import type { RuntimeState } from './state.js';
 import type { StorageDriver } from './storage/driver.js';
 
@@ -117,6 +118,12 @@ export interface ServiceCore<TEnvShape extends z.ZodRawShape, TEvents, TToolOver
    * `no_grant`, `dead`, `transient`.
    */
   hub: ToolHub;
+  /**
+   * The projects, for a tool that handles one in its own code (chassis
+   * 2.3.0): resolve a reference (an id or a slug) to an id, and run the
+   * binding to the hub's project teams after the tool wrote a slug itself.
+   */
+  projects: ToolProjects;
   /** The tool's own test seams (`BootOverrides.tool`); undefined in production. */
   overrides: TToolOverrides | undefined;
 }
@@ -441,6 +448,27 @@ export interface ToolDefinition<
    * sign-in mints a grant that has it.
    */
   hubScopes?: readonly string[];
+  /**
+   * The project teams slot (chassis 2.3.0): whether this tool's projects take
+   * the hub's PROJECT TEAMS, and how. In a workspace the hub manages, a
+   * project whose slug is the key of a project team is bound to that team by
+   * the chassis, which gives the team ONE managed entry on the project at
+   * `role` (`projects/binding.ts`); being seated in a project's team then
+   * means reaching that project in this tool, with no grant written here.
+   *
+   *  - Absent: binds at `editor`, creates nothing on demand.
+   *  - `false`: binds nothing (the tool that writes the project teams itself,
+   *    or one where a project grants nothing).
+   *  - `{ role, createOnDemand, guard }`: `role` (default `editor`) is what
+   *    the team holds; `createOnDemand` (default false) lets `POST
+   *    /projects/ensure` create a missing project from an existing project
+   *    team, for whoever sits in that team and for owners and admins; `guard`
+   *    is asked before every binding and may refuse one.
+   *
+   * Checked at boot (`resolveProjectTeams`). A self-hosted instance and a
+   * cloud-local workspace have slugs and no binding, whatever the slot says.
+   */
+  projectTeams?: ProjectTeamsDeclaration<TDomain>;
 }
 
 /**
@@ -504,6 +532,12 @@ export interface BootOverrides<TToolOverrides = never> {
    * drive every hub answer without a hub. Ignored on oss.
    */
   hubCreateOrg?: HubOrgCreator;
+  /**
+   * Replaces the tool's `projectTeams` slot (chassis 2.3.0), so the chassis
+   * suite proves each declaration (binds, binds nothing, creates on demand, a
+   * guard) on whatever host runs it, whatever that tool declares for itself.
+   */
+  projectTeams?: ProjectTeamsDeclaration<unknown> | undefined;
   /** The tool's own test seams, handed to its `services` slot as `core.overrides`. */
   tool?: TToolOverrides;
   /** Shrinks the webhooks' retry budget, hold, auto-disable streak, listener cache and overlap for the tests. */

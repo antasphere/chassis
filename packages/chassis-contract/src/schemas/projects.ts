@@ -43,8 +43,58 @@ export const projectMetadataSchema = opaqueJsonChecks(z.record(z.string(), z.unk
   `metadata must serialize to at most ${PROJECT_METADATA_MAX_LENGTH} characters`
 );
 
+const UUID_SHAPED = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The length cap of a project slug (a team slug's, so a key the hub accepts always fits). */
+export const PROJECT_SLUG_MAX_LENGTH = 60;
+
+/** True when the text reads as a uuid: an id, never a slug. */
+export function isUuidShaped(value: string): boolean {
+  return UUID_SHAPED.test(value);
+}
+
+/** True for a well-formed project slug (`projectSlugSchema`'s rule, as a predicate). */
+export function isProjectSlug(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length >= 1 &&
+    value.length <= PROJECT_SLUG_MAX_LENGTH &&
+    /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value) &&
+    !UUID_SHAPED.test(value)
+  );
+}
+
+/**
+ * A project's SLUG: lowercase letters and digits in words joined by single
+ * dashes, at most 60 characters, unique in its workspace. It is the name a
+ * command line takes in place of the id (`--project acme`), and in a
+ * workspace the Antasphere hub manages it is the key of the project's team
+ * there. A slug never reads as a uuid: `{id}` in a project route is a slug OR
+ * an id, and the two must never be mistaken for one another.
+ */
+export const projectSlugSchema = z.string().refine(isProjectSlug, {
+  error:
+    'a slug is lowercase letters and digits in words joined by single dashes, at most 60 characters, and never shaped like an id'
+});
+
+/**
+ * How a project is NAMED in a route, a command or a tool input: its id (a
+ * uuid) or its slug. The server resolves the slug inside the request's
+ * workspace; a project the caller cannot read answers 404 either way.
+ */
+export const projectRefSchema = z.union([z.uuid(), projectSlugSchema]);
+export type ProjectRef = z.infer<typeof projectRefSchema>;
+
 export const projectSchema = z.object({
   id: z.string(),
+  /** The project's slug, or null for a project nobody named. */
+  slug: z.string().nullable(),
+  /**
+   * The hub id of the project team this project is bound to, or null. A bound
+   * project's slug follows that team's key and its team entry is managed: both
+   * are refused to a hand edit (`managed_by_hub`).
+   */
+  hubTeamId: z.string().nullable(),
   name: z.string(),
   description: z.string().nullable(),
   metadata: z.record(z.string(), z.unknown()),
@@ -75,6 +125,8 @@ export const projectsListQuerySchema = cursorPageQuerySchema.extend({
 
 export const projectCreateSchema = z.object({
   name: plainText(1, 200),
+  /** Absent: the project has no slug. */
+  slug: projectSlugSchema.optional(),
   description: plainText(0, 2000).optional(),
   metadata: projectMetadataSchema.optional()
 });
@@ -85,13 +137,17 @@ export type ProjectCreate = z.infer<typeof projectCreateSchema>;
 export const projectUpdateSchema = z
   .object({
     name: plainText(1, 200).optional(),
+    /** `null` removes the slug. Refused on a project bound to its team at the hub (`managed_by_hub`). */
+    slug: projectSlugSchema.nullable().optional(),
     /** `null` clears the description. */
     description: plainText(0, 2000).nullable().optional(),
     metadata: projectMetadataSchema.optional()
   })
-  .refine((v) => v.name !== undefined || v.description !== undefined || v.metadata !== undefined, {
-    error: 'at least one of name, description or metadata is required'
-  });
+  .refine(
+    (v) =>
+      v.name !== undefined || v.slug !== undefined || v.description !== undefined || v.metadata !== undefined,
+    { error: 'at least one of name, slug, description or metadata is required' }
+  );
 export type ProjectUpdate = z.infer<typeof projectUpdateSchema>;
 
 /**
@@ -126,6 +182,12 @@ export const projectTeamMemberSchema = z.object({
   membersCount: z.number().int(),
   /** The hub's team id when the team is the account site's projection; null for the tool's own. */
   hubTeamId: z.string().nullable(),
+  /**
+   * True when this entry is the project's OWN team, bound from the hub: the
+   * tool wrote it and keeps it, and a change or a removal by hand answers
+   * `managed_by_hub`. False for a team a manager added.
+   */
+  managed: z.boolean(),
   role: projectRoleSchema,
   addedBy: z.string().nullable(),
   createdAt: z.string()
@@ -164,11 +226,29 @@ export type ProjectMemberAdd = z.infer<typeof projectMemberAddSchema>;
 export const projectMemberRoleSchema = z.object({ role: projectRoleSchema });
 export type ProjectMemberRoleUpdate = z.infer<typeof projectMemberRoleSchema>;
 
+/** `{id}` of every project route: the project's id or its slug. */
+export const projectParamsSchema = z.object({ id: projectRefSchema });
+
 /** A user id is Better Auth's text id, never a uuid: bounded free text, no control characters. */
 export const projectMemberParamsSchema = z.object({
-  id: z.uuid(),
+  id: projectRefSchema,
   userId: noControlChars(z.string().min(1).max(200))
 });
 
-/** `{id}` the project and `{teamId}` the team, both uuids. */
-export const projectTeamParamsSchema = z.object({ id: z.uuid(), teamId: z.uuid() });
+/** `{id}` the project (its id or its slug) and `{teamId}` the team (a uuid). */
+export const projectTeamParamsSchema = z.object({ id: projectRefSchema, teamId: z.uuid() });
+
+/**
+ * `POST /projects/ensure`: the project of a slug, made first when the tool
+ * creates projects on demand and the workspace holds a project team of that
+ * key the caller may act through.
+ */
+export const projectEnsureSchema = z.object({ slug: projectSlugSchema });
+export type ProjectEnsure = z.infer<typeof projectEnsureSchema>;
+
+export const projectEnsureResultSchema = z.object({
+  project: projectSchema,
+  /** True when this call created the project; false when it was already there. */
+  created: z.boolean()
+});
+export type ProjectEnsureResult = z.infer<typeof projectEnsureResultSchema>;

@@ -461,6 +461,24 @@ describe(`${bin} projects`, () => {
       status: 403,
       argv: ['projects', 'members', 'add', 'p-1', 'g@x.co', '--role', 'viewer'],
       says: 'a guest cannot be a project member'
+    },
+    {
+      code: 'slug_taken',
+      status: 409,
+      argv: ['projects', 'create', 'Atlas', '--slug', 'atlas'],
+      says: 'Another project of this workspace already has that slug.'
+    },
+    {
+      code: 'slug_restricted',
+      status: 403,
+      argv: ['projects', 'update', 'p-1', '--slug', 'atlas'],
+      says: 'only an owner or an admin gives a project its slug'
+    },
+    {
+      code: 'managed_by_hub',
+      status: 403,
+      argv: ['projects', 'update', 'atlas', '--slug', 'other'],
+      says: 'its slug follows that team'
     }
   ];
 
@@ -539,12 +557,165 @@ describe(`${bin} projects`, () => {
     expect(h.out()).toContain('\\u001b');
   });
 
+  // ── a project by its slug (2.3.0) ──────────────────────────────────────────
+
+  const SLUGGED = { ...PROJECT, slug: 'atlas', hubTeamId: null };
+  const BOUND = { ...PROJECT, slug: 'atlas', hubTeamId: '7b0c3d1e-2f4a-4b6c-8d9e-0f1a2b3c4d5e' };
+  const TEAM_ENTRY = {
+    kind: 'team',
+    teamId: 't-1',
+    slug: 'project-atlas',
+    name: 'Atlas',
+    hubTeamId: BOUND.hubTeamId,
+    membersCount: 2,
+    role: 'editor',
+    managed: true,
+    addedBy: null,
+    createdAt: '2026-01-02T03:04:05.000Z'
+  };
+
+  it('every verb sends the slug where the id went: the server reads either', async () => {
+    const verbs: Array<[string[], string, string]> = [
+      [['get', 'atlas'], 'GET', '/api/v1/projects/atlas'],
+      [['update', 'atlas', '--name', 'A'], 'PATCH', '/api/v1/projects/atlas'],
+      [['archive', 'atlas'], 'POST', '/api/v1/projects/atlas/archive'],
+      [['unarchive', 'atlas'], 'POST', '/api/v1/projects/atlas/unarchive'],
+      [['members', 'list', 'atlas'], 'GET', '/api/v1/projects/atlas/members'],
+      [['members', 'add', 'atlas', 'u2', '--role', 'viewer'], 'POST', '/api/v1/projects/atlas/members'],
+      [['members', 'role', 'atlas', 'u2', 'editor'], 'PATCH', '/api/v1/projects/atlas/members/u2'],
+      [['members', 'remove', 'atlas', 'u2'], 'DELETE', '/api/v1/projects/atlas/members/u2']
+    ];
+    for (const [argv, method, path] of verbs) {
+      const h = harness([
+        {
+          body:
+            argv[0] === 'members' && argv[1] === 'list'
+              ? { members: [], nextCursor: null }
+              : argv[0] === 'members'
+                ? MEMBER
+                : SLUGGED
+        }
+      ]);
+      expect(await run(['projects', ...argv, ...WIRED], h.io), argv.join(' ')).toBe(0);
+      expect(h.calls.map((c) => [c.method, c.path])).toEqual([[method, path]]);
+    }
+  });
+
+  it('get and list show the slug, and a project bound to its team says so', async () => {
+    const one = harness([{ body: BOUND }]);
+    expect(await run(['projects', 'get', 'atlas', ...WIRED], one.io)).toBe(0);
+    expect(one.out()).toContain('slug:        atlas');
+    expect(one.out()).toContain('team:        its own team on the Antasphere account site');
+
+    const plain = harness([{ body: PROJECT }]);
+    expect(await run(['projects', 'get', 'p-1', ...WIRED], plain.io)).toBe(0);
+    expect(plain.out()).not.toContain('slug:');
+    expect(plain.out()).not.toContain('team:');
+
+    const list = harness([
+      { body: { projects: [SLUGGED, { ...PROJECT, id: 'p-9', slug: null }], nextCursor: null } }
+    ]);
+    expect(await run(['projects', 'list', ...WIRED], list.io)).toBe(0);
+    const [first, second] = list.out().trimEnd().split('\n');
+    expect(first).toMatch(/^p-1\s+atlas\s+manager\s/);
+    expect(second).toMatch(/^p-9\s+-\s+manager\s/);
+  });
+
+  it('create --slug carries the slug; update --slug sets it and --clear-slug sends null', async () => {
+    const created = harness([{ status: 201, body: SLUGGED }]);
+    expect(await run(['projects', 'create', 'Atlas', '--slug', 'atlas', ...WIRED], created.io)).toBe(0);
+    expect(created.calls[0]!.body).toEqual({ name: 'Atlas', slug: 'atlas' });
+
+    const set = harness([{ body: SLUGGED }]);
+    expect(await run(['projects', 'update', 'p-1', '--slug', 'atlas', ...WIRED], set.io)).toBe(0);
+    expect(set.calls[0]).toEqual({ method: 'PATCH', path: '/api/v1/projects/p-1', body: { slug: 'atlas' } });
+
+    const cleared = harness([{ body: PROJECT }]);
+    expect(await run(['projects', 'update', 'atlas', '--clear-slug', ...WIRED], cleared.io)).toBe(0);
+    expect(cleared.calls[0]!.body).toEqual({ slug: null });
+  });
+
+  it('a slug that is not one is refused before any request, with the rule', async () => {
+    for (const argv of [
+      ['create', 'Atlas', '--slug', 'Not A Slug'],
+      ['update', 'p-1', '--slug', 'a--b'],
+      ['update', 'p-1', '--slug', '11111111-1111-4111-8111-111111111111'],
+      ['ensure', 'UPPER']
+    ]) {
+      const h = harness();
+      expect(await run(['projects', ...argv, ...WIRED], h.io), argv.join(' ')).toBe(1);
+      expect(h.calls).toEqual([]);
+      expect(h.err()).toContain('is not a slug');
+    }
+    const both = harness();
+    expect(await run(['projects', 'update', 'p-1', '--slug', 'a', '--clear-slug', ...WIRED], both.io)).toBe(
+      1
+    );
+    expect(both.calls).toEqual([]);
+  });
+
+  it('ensure → POST /api/v1/projects/ensure, and says whether the project was created', async () => {
+    const made = harness([{ status: 201, body: { project: BOUND, created: true } }]);
+    expect(await run(['projects', 'ensure', 'atlas', ...WIRED], made.io)).toBe(0);
+    expect(made.calls).toEqual([
+      { method: 'POST', path: '/api/v1/projects/ensure', body: { slug: 'atlas' } }
+    ]);
+    expect(made.out()).toContain('Created project "Atlas" from its team.');
+
+    const found = harness([{ body: { project: BOUND, created: false } }]);
+    expect(await run(['projects', 'ensure', 'atlas', ...WIRED], found.io)).toBe(0);
+    expect(found.out()).toContain('Project "Atlas" is there.');
+    expect(found.out()).toContain('slug:        atlas');
+  });
+
+  it('ensure --json prints { project, created } byte-exactly', async () => {
+    const body = { project: { ...BOUND, name: RAW_NAME }, created: true };
+    const h = harness([{ status: 201, body }]);
+    expect(await run(['projects', 'ensure', 'atlas', '--json', ...WIRED], h.io)).toBe(0);
+    expect(h.out()).toBe(`${JSON.stringify(body, null, 2)}\n`);
+  });
+
+  it('ensure on a 404 names the three things it cannot tell apart', async () => {
+    const h = harness([refusal(404, 'not_found')]);
+    expect(await run(['projects', 'ensure', 'atlas', ...WIRED], h.io)).toBe(1);
+    expect(h.err()).toContain('No project "atlas" for you here.');
+    expect(h.err()).toContain('you are not in it');
+    expect(h.err()).not.toContain('terse wire message');
+  });
+
+  it('the project’s own team is marked in the members list, and its entry is refused with where it is managed', async () => {
+    const list = harness([{ body: { members: [TEAM_ENTRY], nextCursor: null } }]);
+    expect(await run(['projects', 'members', 'list', 'atlas', ...WIRED], list.io)).toBe(0);
+    expect(list.out()).toContain('project-atlas');
+
+    const team = { id: 't-1', slug: 'project-atlas', name: 'Atlas', hubTeamId: BOUND.hubTeamId };
+    const refused = harness([
+      { body: { teams: [team], nextCursor: null } },
+      {
+        status: 403,
+        body: {
+          error: {
+            code: 'managed_by_hub',
+            message: 'terse wire message',
+            details: { manageUrl: 'https://account.example' }
+          }
+        }
+      }
+    ]);
+    expect(
+      await run(['projects', 'members', 'remove', 'atlas', 'project-atlas', '--team', ...WIRED], refused.io)
+    ).toBe(1);
+    expect(refused.err()).toContain("That team is the project's own team");
+    expect(refused.err()).toContain('https://account.example');
+    expect(refused.err()).not.toContain('terse wire message');
+  });
+
   // ── the command tree ───────────────────────────────────────────────────────
 
   it('completion enumerates the new group from the live tree', async () => {
     const h = harness();
     expect(await run(['completion', 'zsh'], h.io)).toBe(0);
     expect(h.out()).toContain('projects');
-    expect(h.out()).toContain('list get create update archive unarchive members');
+    expect(h.out()).toContain('list get create ensure update archive unarchive members');
   });
 });

@@ -23,6 +23,10 @@ export const teamSlugSchema = z
   .min(1)
   .max(60);
 
+/** The two kinds of team: an ordinary one, and a project's own at the hub. */
+export const teamKindSchema = z.enum(['team', 'project']);
+export type TeamKind = z.infer<typeof teamKindSchema>;
+
 export const teamSchema = z.object({
   id: z.string(),
   slug: z.string(),
@@ -35,6 +39,14 @@ export const teamSchema = z.object({
    * Manage link opens it there); null for a team the tool owns.
    */
   hubTeamId: z.string().nullable(),
+  /**
+   * `project` for a project's team at the hub, the one a project of the same
+   * key binds to by itself; `team` for every other team, and for every team
+   * the tool owns.
+   */
+  kind: teamKindSchema,
+  /** The project's key at the hub, set if and only if `kind` is `project`. */
+  projectKey: z.string().nullable(),
   createdAt: z.string(),
   updatedAt: z.string()
 });
