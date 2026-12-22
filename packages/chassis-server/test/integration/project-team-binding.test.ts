@@ -830,6 +830,9 @@ describe('a tool with a guard, a role of its own and no creation on demand', () 
   const sam = person('sam-guard', ORG_GUARD, 'member');
   const YES = projectTeam(60, 'proven');
   const NO = projectTeam(61, 'unproven');
+  const LATER = projectTeam(62, 'later');
+  const RACY = projectTeam(63, 'racy');
+  const ELSEWHERE = projectTeam(64, 'elsewhere');
   const asked: string[] = [];
 
   beforeAll(async () => {
@@ -841,9 +844,18 @@ describe('a tool with a guard, a role of its own and no creation on demand', () 
         hubNow: now,
         projectTeams: {
           role: 'viewer',
-          guard: (candidate) => {
+          guard: async (candidate) => {
             asked.push(candidate.slug);
-            return candidate.slug === 'proven';
+            if (candidate.slug === 'racy') {
+              // Another writer binds this project between the binding's read
+              // and its write.
+              await guarded.db.pool.query(`UPDATE projects SET hub_team_id = $1 WHERE id = $2`, [
+                ELSEWHERE.id,
+                candidate.projectId
+              ]);
+              return true;
+            }
+            return candidate.slug === 'proven' || candidate.slug === 'later';
           }
         }
       }
@@ -889,7 +901,8 @@ describe('a tool with a guard, a role of its own and no creation on demand', () 
   it('without createOnDemand, ensure answers what exists and creates nothing', async () => {
     const ws = await workspaceIdOf(guarded, ORG_GUARD);
     const asSam = call(guarded, sam, ws);
-    const LATER = projectTeam(62, 'later');
+    // `later` is a key the guard accepts and Sam is seated in its team: the
+    // one thing that keeps the project from being created is the slot.
     hub.setOrgTeams(ORG_GUARD, [YES, NO, LATER]);
     seat(sam, [YES, NO, LATER]);
     await pass(guarded, sam);
@@ -899,6 +912,26 @@ describe('a tool with a guard, a role of its own and no creation on demand', () 
     expect(rows).toEqual([]);
     const found = await asSam('/projects/ensure', { method: 'POST', body: { slug: 'proven' } });
     expect(found.status).toBe(200);
+  });
+
+  it('a project bound by another writer since the read is left to that writer', async () => {
+    const ws = await workspaceIdOf(guarded, ORG_GUARD);
+    const asRae = call(guarded, rae, ws);
+    // No team of that key yet: the project is created unbound, the guard not asked.
+    const racy = await readJson(
+      await asRae('/projects', { method: 'POST', body: { name: 'R', slug: 'racy' } })
+    );
+    expect(racy).toMatchObject({ hubTeamId: null });
+    expect(asked).not.toContain('racy');
+
+    hub.setOrgTeams(ORG_GUARD, [YES, NO, LATER, RACY, ELSEWHERE]);
+    seat(sam, [YES, NO, LATER, RACY, ELSEWHERE]);
+    await pass(guarded, sam);
+    // The guard was asked, and while it answered the project was bound to
+    // another team. The binding's write finds the project no longer unbound
+    // and changes nothing.
+    expect(asked).toContain('racy');
+    expect(await projectRow(guarded, racy.id as string)).toMatchObject({ hub_team_id: ELSEWHERE.id });
   });
 });
 
