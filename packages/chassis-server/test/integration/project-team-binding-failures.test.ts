@@ -1,0 +1,613 @@
+/**
+ * What the binding owes when something fails or races (chassis 2.3.0,
+ * `projects/binding.ts`), each case first met by the independent verifier of
+ * the lane that wrote the binding, and kept here as a test:
+ *
+ *  - a guard that throws refuses ONE project, in a pass and in a request;
+ *  - a tool that bound projects and then declares `projectTeams: false` gets
+ *    them back as its own;
+ *  - every binding is audited and counted, whoever made it, and one that took
+ *    over an entry written by hand says the role it had;
+ *  - a slug that cannot follow its team's key is not written at all, and no
+ *    project loses its slug because another's rename is waiting;
+ *  - renames, slug writes and ensures at once never answer 500;
+ *  - an entry is never left behind an unbind;
+ *  - the pieces a tool reads (`core.projects.bind`, the export, the event of
+ *    a project made on demand, the bound on ensure's calls to the hub).
+ *
+ * `project-team-binding.test.ts` holds the rule itself.
+ */
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import AdmZip from 'adm-zip';
+import { createDatabase, createTestApp, readJson, startPostgres, type TestApp, host } from './helpers.js';
+import { FakeHub, type FakeHubTeam, type HubUserFixture } from '@antasphere/chassis-server/testing';
+import {
+  bindWorkspaceProjects,
+  createToolProjects,
+  ensureProject
+} from '@antasphere/chassis-server/projects';
+import * as sso from './sso-helpers.js';
+
+const OWNER = { email: 'owner@owes.test', name: 'Op Owner', password: 'op-owner-password-owes-1' };
+const org = (n: number) => `46460000-aaaa-4bbb-8ccc-${String(n).padStart(12, '0')}`;
+const team = (n: number) => `46460000-dddd-4eee-8fff-${String(n).padStart(12, '0')}`;
+const projectTeam = (n: number, key: string): FakeHubTeam => ({
+  id: team(n),
+  slug: `project-${key}`,
+  name: `Project ${key}`,
+  kind: 'project',
+  projectKey: key
+});
+
+/** The production windows, so a test says which one it crosses. */
+const DIALS = {
+  reconcileTtlMs: 10_000,
+  reconcileStaleMaxMs: 15 * 60_000,
+  retryMs: 250,
+  orgsTimeoutMs: 5_000,
+  tokenTimeoutMs: 5_000,
+  orgTeamsTtlMs: 5 * 60_000,
+  orgTeamsEnsureFloorMs: 1_000
+};
+let clock = Date.now();
+const now = () => clock;
+const METRICS_TOKEN = 'owes-metrics-token';
+
+let container: StartedPostgreSqlContainer;
+let hub: FakeHub;
+const apps: TestApp[] = [];
+
+/** One instance on its own database, or a second boot on a database a first one filled (`setup: false`). */
+async function boot(dbUrl: string, projectTeams: unknown, setup = true): Promise<TestApp> {
+  const app = await createTestApp(
+    dbUrl,
+    {
+      EDITION: 'cloud',
+      HUB_ISSUER_URL: hub.issuer,
+      HUB_CLIENT_ID: host.hubClientId,
+      HUB_CLIENT_SECRET: 'integration-test-hub-secret-owes',
+      METRICS_TOKEN
+    },
+    { hubDials: DIALS, hubNow: now, projectTeams: projectTeams as never }
+  );
+  apps.push(app);
+  if (setup) {
+    const res = await app.app.request(
+      '/api/v1/setup',
+      sso.json({ setupToken: 'integration-test-setup-token', instanceName: 'Owes', owner: OWNER })
+    );
+    expect(res.status).toBe(201);
+  }
+  return app;
+}
+
+interface Person {
+  fixture: HubUserFixture;
+  cookie: string;
+}
+const person = (sub: string, o: string, role: 'owner' | 'admin' | 'member'): Person => ({
+  fixture: { sub, email: `${sub}@owes.test`, name: sub, workspaceId: o, role, workspaceName: `Org ${o}` },
+  cookie: ''
+});
+const seat = (p: Person, teams: FakeHubTeam[]) =>
+  hub.setUserOrg(p.fixture.sub, p.fixture.workspaceId, { name: 'Org', role: p.fixture.role!, teams });
+const workspaceOf = async (app: TestApp, o: string) =>
+  (await app.db.pool.query(`SELECT id FROM workspaces WHERE central_account_id = $1`, [o])).rows[0]
+    .id as string;
+
+interface Answer {
+  status: number;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  body: any;
+}
+const call =
+  (app: TestApp, p: Person, ws: string) =>
+  async (path: string, method = 'GET', body?: unknown): Promise<Answer> => {
+    const res = await app.app.request(`/api/v1${path}`, {
+      method,
+      headers: {
+        cookie: p.cookie,
+        'x-workspace-id': ws,
+        'content-type': 'application/json',
+        'x-forwarded-for': sso.nextIp()
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {})
+    });
+    return { status: res.status, body: await readJson(res) };
+  };
+/** A whole pass for this person: their own window and the team list's both expired, then a read. */
+async function pass(app: TestApp, p: Person): Promise<void> {
+  clock += DIALS.orgTeamsTtlMs + DIALS.reconcileTtlMs + 1_000;
+  expect((await app.app.request('/api/v1/me', { headers: { cookie: p.cookie } })).status).toBe(200);
+}
+const rows = async (app: TestApp, text: string, values: unknown[] = []) =>
+  (await app.db.pool.query(text, values)).rows;
+const projectRow = async (app: TestApp, id: string) =>
+  (await rows(app, `SELECT slug, hub_team_id, updated_at FROM projects WHERE id = $1`, [id]))[0] as {
+    slug: string | null;
+    hub_team_id: string | null;
+    updated_at: Date;
+  };
+const entries = (app: TestApp, projectId: string) =>
+  rows(
+    app,
+    `SELECT pt.role, t.hub_team_id FROM project_teams pt
+       JOIN workspace_teams t ON t.id = pt.team_id WHERE pt.project_id = $1 ORDER BY t.hub_team_id`,
+    [projectId]
+  );
+const bindAudits = (app: TestApp, projectId: string) =>
+  rows(
+    app,
+    `SELECT actor_via, actor_user_id, metadata FROM audit_log
+      WHERE action = 'project.team_bind' AND resource_id = $1 ORDER BY created_at`,
+    [projectId]
+  );
+/** The audit is written after the answer: wait for the rows a request left. */
+async function settledBindAudits(app: TestApp, projectId: string, count: number) {
+  for (let i = 0; i < 100; i++) {
+    const found = await bindAudits(app, projectId);
+    if (found.length >= count) return found;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return bindAudits(app, projectId);
+}
+
+/** An instance, one organization on it, and its owner signed in. */
+async function world(n: number, projectTeams: unknown, teams: FakeHubTeam[]) {
+  const O = org(n);
+  const app = await boot(await createDatabase(container, `owes_${n}`), projectTeams);
+  const olga = person(`w${n}-olga`, O, 'owner');
+  hub.setOrgTeams(O, teams);
+  seat(olga, []);
+  olga.cookie = await sso.ssoLogin(app, hub, olga.fixture);
+  const ws = await workspaceOf(app, O);
+  return { O, app, olga, ws, asOlga: call(app, olga, ws) };
+}
+/** A project written straight to the table, as a tool's own code would. */
+const insertProject = async (app: TestApp, ws: string, slug: string) =>
+  (
+    await rows(app, `INSERT INTO projects (workspace_id, name, slug) VALUES ($1, $2, $2) RETURNING id`, [
+      ws,
+      slug
+    ])
+  )[0].id as string;
+
+beforeAll(async () => {
+  [container, hub] = await Promise.all([startPostgres(), FakeHub.start({ clientId: host.hubClientId })]);
+}, 240_000);
+// One instance per test, stopped with it: a dozen open at once exhaust the container's connections.
+afterEach(async () => {
+  for (const app of apps.splice(0)) await app.stop();
+});
+afterAll(async () => {
+  await Promise.all([container?.stop(), hub?.stop()]);
+});
+
+describe('a guard that throws', () => {
+  it('refuses that one project: the others are bound with their entry, audited, and a slug write is answered, never a 500', async () => {
+    let down = false;
+    const { app, O, ws, olga, asOlga } = await world(
+      1,
+      {
+        createOnDemand: true,
+        guard: (candidate: { slug: string }) => {
+          if (down && candidate.slug.startsWith('bad')) throw new Error('the tool’s own registry is down');
+          return true;
+        }
+      },
+      []
+    );
+    const mia = person('w1-mia', O, 'member');
+    seat(mia, []);
+    mia.cookie = await sso.ssoLogin(app, hub, mia.fixture);
+    // `bad` is the older project, so the guard throws BEFORE the pass reaches `good`.
+    const bad = (await asOlga('/projects', 'POST', { name: 'Bad', slug: 'bad' })).body;
+    const good = (await asOlga('/projects', 'POST', { name: 'Good', slug: 'good' })).body;
+
+    down = true;
+    const teams = [projectTeam(1, 'good'), projectTeam(2, 'bad'), projectTeam(3, 'bad-too')];
+    hub.setOrgTeams(O, [...teams, projectTeam(4, 'bad-three'), projectTeam(5, 'bad-four')]);
+    seat(mia, [projectTeam(1, 'good')]);
+    await pass(app, mia);
+
+    expect(await projectRow(app, good.id)).toMatchObject({ hub_team_id: team(1) });
+    expect(await entries(app, good.id)).toEqual([{ role: 'editor', hub_team_id: team(1) }]);
+    expect((await call(app, mia, ws)('/projects/good')).body).toMatchObject({ myRole: 'editor' });
+    expect(await projectRow(app, bad.id)).toMatchObject({ hub_team_id: null });
+    expect(await entries(app, bad.id)).toEqual([]);
+    const audits = await bindAudits(app, good.id);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({
+      actor_via: 'system',
+      metadata: { reason: 'hub_reconcile', slug: 'good' }
+    });
+
+    // In a request: the teams are mirrored (the owner's pass), the guard still throws.
+    await pass(app, olga);
+    const created = await asOlga('/projects', 'POST', { name: 'Bad too', slug: 'bad-too' });
+    expect(created.status).toBe(201);
+    expect(created.body).toMatchObject({ slug: 'bad-too', hubTeamId: null });
+    const blank = (await asOlga('/projects', 'POST', { name: 'Blank' })).body;
+    const patched = await asOlga(`/projects/${blank.id}`, 'PATCH', { slug: 'bad-three' });
+    expect(patched.status).toBe(200);
+    expect(patched.body).toMatchObject({ slug: 'bad-three', hubTeamId: null });
+    // And an ensure the guard throws on creates nothing and answers 404.
+    const ensured = await asOlga('/projects/ensure', 'POST', { slug: 'bad-four' });
+    expect(ensured.status).toBe(404);
+    expect(await rows(app, `SELECT id FROM projects WHERE slug = 'bad-four'`)).toEqual([]);
+
+    // The guard answers again: the next pass binds what it refused.
+    down = false;
+    await pass(app, olga);
+    expect(await projectRow(app, bad.id)).toMatchObject({ hub_team_id: team(2) });
+    expect(await entries(app, bad.id)).toEqual([{ role: 'editor', hub_team_id: team(2) }]);
+  });
+});
+
+describe('a tool that bound projects, then declares projectTeams: false', () => {
+  it('gets them back: nobody loses access by the switch, nothing reads as bound or managed, and a manager edits and removes', async () => {
+    const O = org(2);
+    const url = await createDatabase(container, 'owes_2');
+    const bound = await boot(url, {});
+    const olga = person('w2-olga', O, 'owner');
+    const mia = person('w2-mia', O, 'member');
+    hub.setOrgTeams(O, [projectTeam(20, 'three')]);
+    seat(olga, []);
+    seat(mia, [projectTeam(20, 'three')]);
+    olga.cookie = await sso.ssoLogin(bound, hub, olga.fixture);
+    mia.cookie = await sso.ssoLogin(bound, hub, mia.fixture);
+    const ws = await workspaceOf(bound, O);
+    const project = (await call(bound, olga, ws)('/projects', 'POST', { name: 'T', slug: 'three' })).body;
+    expect(project).toMatchObject({ hubTeamId: team(20) });
+    expect(await entries(bound, project.id)).toEqual([{ role: 'editor', hub_team_id: team(20) }]);
+
+    // The same database, the binding switched off.
+    const off = await boot(url, false, false);
+    await pass(off, olga);
+    await pass(off, mia);
+    const asOlga = call(off, olga, ws);
+    const asMia = call(off, mia, ws);
+    // Nothing was deleted and nobody lost access.
+    expect((await asMia('/projects/three')).body).toMatchObject({ myRole: 'editor' });
+    // Nothing reads as the hub's any more.
+    expect((await asOlga('/projects/three')).body).toMatchObject({ slug: 'three', hubTeamId: null });
+    const listed = (await asOlga('/projects/three/members')).body.members as Array<Record<string, unknown>>;
+    const entry = listed.find((m) => m.kind === 'team')!;
+    expect(entry).toMatchObject({ managed: false, role: 'editor' });
+
+    // The entry is an ordinary one: its role is changed, then it is removed.
+    const role = await asOlga(`/projects/three/teams/${entry.teamId as string}`, 'PATCH', { role: 'viewer' });
+    expect(role.status).toBe(200);
+    expect((await asMia('/projects/three')).body).toMatchObject({ myRole: 'viewer' });
+    const removed = await asOlga(`/projects/three/teams/${entry.teamId as string}`, 'DELETE');
+    expect(removed.status).toBe(200);
+    expect((await asMia('/projects/three')).status).toBe(404);
+    // No pass writes it back.
+    await pass(off, mia);
+    expect(await entries(off, project.id)).toEqual([]);
+
+    // The slug is the tool's own again, and a team retired at the hub holds nothing.
+    hub.setOrgTeams(O, []);
+    seat(mia, []);
+    await pass(off, olga);
+    const renamed = await asOlga('/projects/three', 'PATCH', { slug: 'other' });
+    expect(renamed.status).toBe(200);
+    expect(renamed.body).toMatchObject({ slug: 'other', hubTeamId: null });
+  });
+});
+
+describe('every binding is audited and counted, whoever made it', () => {
+  it('a slug written at create, a slug written by an edit and an ensure each leave project.team_bind, with the person and the reason', async () => {
+    const { app, olga, asOlga } = await world(4, { createOnDemand: true }, [
+      projectTeam(31, 'viapost'),
+      projectTeam(32, 'viapatch'),
+      projectTeam(33, 'viaensure')
+    ]);
+    const [me] = await rows(app, `SELECT id FROM "user" WHERE email = $1`, [olga.fixture.email]);
+    const posted = (await asOlga('/projects', 'POST', { name: 'x', slug: 'viapost' })).body;
+    const blank = (await asOlga('/projects', 'POST', { name: 'y' })).body;
+    const patched = (await asOlga(`/projects/${blank.id}`, 'PATCH', { slug: 'viapatch' })).body;
+    const ensured = (await asOlga('/projects/ensure', 'POST', { slug: 'viaensure' })).body.project;
+    expect([posted.hubTeamId, patched.hubTeamId, ensured.hubTeamId]).toEqual([team(31), team(32), team(33)]);
+
+    const reasons: Array<[string, string]> = [
+      [posted.id, 'slug_write'],
+      [patched.id, 'slug_write'],
+      [ensured.id, 'ensure']
+    ];
+    for (const [projectId, reason] of reasons) {
+      const audits = await settledBindAudits(app, projectId, 1);
+      expect(audits, reason).toHaveLength(1);
+      expect(audits[0]).toMatchObject({
+        actor_via: 'system',
+        actor_user_id: null,
+        metadata: { reason, role: 'editor', byUserId: me.id }
+      });
+    }
+    const metrics = await (
+      await app.app.request('/metrics', { headers: { authorization: `Bearer ${METRICS_TOKEN}` } })
+    ).text();
+    expect(metrics).toMatch(/hub_project_bindings_total\{change="bound"\} 3/);
+  });
+
+  it('a binding that takes over an entry written by hand lowers it to the declared role and says the role it had', async () => {
+    const O = org(6);
+    const plain: FakeHubTeam = {
+      id: team(50),
+      slug: 'project-six',
+      name: 'Six',
+      kind: 'team',
+      projectKey: null
+    };
+    const { app, ws, asOlga } = await world(6, {}, [plain]);
+    const mia = person('w6-mia', O, 'member');
+    seat(mia, [plain]);
+    mia.cookie = await sso.ssoLogin(app, hub, mia.fixture);
+    const project = (await asOlga('/projects', 'POST', { name: 'Six', slug: 'six' })).body;
+    const [mirrored] = await rows(app, `SELECT id FROM workspace_teams WHERE hub_team_id = $1`, [team(50)]);
+    await asOlga(`/projects/${project.id}/members`, 'POST', { teamId: mirrored.id, role: 'manager' });
+    expect((await call(app, mia, ws)('/projects/six')).body).toMatchObject({ myRole: 'manager' });
+
+    // The team is marked as the project's own at the hub.
+    hub.setOrgTeams(O, [projectTeam(50, 'six')]);
+    seat(mia, [projectTeam(50, 'six')]);
+    await pass(app, mia);
+    expect((await call(app, mia, ws)('/projects/six')).body).toMatchObject({ myRole: 'editor' });
+    expect(await entries(app, project.id)).toEqual([{ role: 'editor', hub_team_id: team(50) }]);
+    const audits = await bindAudits(app, project.id);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]!.metadata).toMatchObject({ role: 'editor', replacedRole: 'manager' });
+  });
+});
+
+describe('a slug that cannot follow its team’s key', () => {
+  it('is not written at all while the name is held, and follows once it is given up', async () => {
+    const { app, O, olga, asOlga } = await world(7, {}, [projectTeam(10, 'aaa')]);
+    const a = (await asOlga('/projects', 'POST', { name: 'A', slug: 'aaa' })).body;
+    const b = (await asOlga('/projects', 'POST', { name: 'B', slug: 'bbb' })).body;
+    expect(a).toMatchObject({ hubTeamId: team(10) });
+    // The team's key becomes a name another project holds.
+    hub.setOrgTeams(O, [projectTeam(10, 'bbb')]);
+    await pass(app, olga);
+    const first = await projectRow(app, a.id);
+    expect(first).toMatchObject({ slug: 'aaa', hub_team_id: team(10) });
+    for (let i = 0; i < 3; i++) {
+      await pass(app, olga);
+      const again = await projectRow(app, a.id);
+      expect(again.slug).toBe('aaa');
+      expect(again.updated_at.getTime()).toBe(first.updated_at.getTime());
+    }
+    // The other project gives the name up: the next pass moves the slug.
+    expect((await asOlga(`/projects/${b.id}`, 'PATCH', { slug: 'zzz' })).status).toBe(200);
+    await pass(app, olga);
+    expect(await projectRow(app, a.id)).toMatchObject({ slug: 'bbb', hub_team_id: team(10) });
+  });
+
+  it('a waiting rename takes no other project’s slug: in a chain whose end is held, every project keeps its own', async () => {
+    const { app, O, olga, asOlga } = await world(8, {}, [projectTeam(11, 'k1'), projectTeam(12, 'k2')]);
+    const one = (await asOlga('/projects', 'POST', { name: '1', slug: 'k1' })).body;
+    const two = (await asOlga('/projects', 'POST', { name: '2', slug: 'k2' })).body;
+    const three = (await asOlga('/projects', 'POST', { name: '3', slug: 'k3' })).body;
+    // k1 → k2 while k2 → k3, and k3 is held by a project that goes nowhere.
+    hub.setOrgTeams(O, [projectTeam(11, 'k2'), projectTeam(12, 'k3')]);
+    await pass(app, olga);
+    expect([
+      (await projectRow(app, one.id)).slug,
+      (await projectRow(app, two.id)).slug,
+      (await projectRow(app, three.id)).slug
+    ]).toEqual(['k1', 'k2', 'k3']);
+    // The end of the chain is freed: both follow, in one pass.
+    expect((await asOlga(`/projects/${three.id}`, 'PATCH', { slug: 'k9' })).status).toBe(200);
+    await pass(app, olga);
+    expect([(await projectRow(app, one.id)).slug, (await projectRow(app, two.id)).slug]).toEqual([
+      'k2',
+      'k3'
+    ]);
+  });
+});
+
+describe('writes that meet', () => {
+  it('renames, passes, ensures, creates and slug edits at once: no 500, no pass throws, and every bound project ends with its slug and its one entry', async () => {
+    const K = 6;
+    const { app, ws, asOlga } = await world(
+      14,
+      { createOnDemand: true },
+      Array.from({ length: K }, (_, i) => projectTeam(100 + i, `s${i}`))
+    );
+    const thrown: string[] = [];
+    const statuses: Record<string, number> = {};
+    const bind = () =>
+      bindWorkspaceProjects(app.db.db, ws, { role: 'editor', createOnDemand: true }).catch((e: unknown) => {
+        thrown.push(String((e as { cause?: Error }).cause?.message ?? (e as Error).message));
+      });
+    const tally = async (answer: Promise<Answer>) => {
+      const res = await answer;
+      const key = `${res.status} ${res.body?.error?.code ?? ''}`.trim();
+      statuses[key] = (statuses[key] ?? 0) + 1;
+    };
+    for (let round = 0; round < 20; round++) {
+      await Promise.all([
+        rows(
+          app,
+          `UPDATE workspace_teams
+              SET project_key = 's' || ((right(hub_team_id, 1)::int + $1) % ${K})
+            WHERE workspace_id = $2 AND kind = 'project'`,
+          [round % K, ws]
+        ),
+        bind(),
+        bind(),
+        bind(),
+        tally(asOlga('/projects/ensure', 'POST', { slug: `s${round % K}` })),
+        tally(asOlga('/projects/ensure', 'POST', { slug: `s${round % K}` })),
+        tally(asOlga('/projects', 'POST', { name: 'n', slug: `s${(round + 1) % K}` })),
+        tally(asOlga(`/projects/s${(round + 2) % K}`, 'PATCH', { slug: `t${round}` }))
+      ]);
+    }
+    await bind();
+    await bind();
+    expect(thrown).toEqual([]);
+    expect(Object.keys(statuses).filter((key) => key.startsWith('5'))).toEqual([]);
+    // A bound project carries its team's key, or that key is held by another
+    // project and the slug waits; and it has its one entry.
+    const state = async () =>
+      (
+        await rows(
+          app,
+          `SELECT count(*) FILTER (
+                    WHERE p.hub_team_id IS NOT NULL AND p.slug IS DISTINCT FROM t.project_key
+                  )::int AS waiting,
+                  count(*) FILTER (
+                    WHERE p.hub_team_id IS NOT NULL AND p.slug IS DISTINCT FROM t.project_key
+                      AND NOT EXISTS (
+                        SELECT 1 FROM projects o
+                         WHERE o.workspace_id = p.workspace_id AND o.slug = t.project_key AND o.id <> p.id
+                      )
+                  )::int AS wrong_slug,
+                  count(*) FILTER (
+                    WHERE (SELECT count(*) FROM project_teams x WHERE x.project_id = p.id)
+                          <> (CASE WHEN p.hub_team_id IS NULL THEN 0 ELSE 1 END)
+                  )::int AS bad_entries
+             FROM projects p LEFT JOIN workspace_teams t ON t.hub_team_id = p.hub_team_id
+            WHERE p.workspace_id = $1`,
+          [ws]
+        )
+      )[0];
+    expect(await state()).toMatchObject({ wrong_slug: 0, bad_entries: 0 });
+    // Every name an unbound project holds is given up: nothing waits any more.
+    await rows(app, `UPDATE projects SET slug = NULL WHERE workspace_id = $1 AND hub_team_id IS NULL`, [ws]);
+    await bind();
+    await bind();
+    expect(thrown).toEqual([]);
+    expect(await state()).toEqual({ waiting: 0, wrong_slug: 0, bad_entries: 0 });
+  }, 240_000);
+
+  it('a bind whose entry is still being written while the team turns ordinary leaves no entry behind', async () => {
+    const { app, ws } = await world(12, {}, [projectTeam(80, 'elev')]);
+    const id = await insertProject(app, ws, 'elev');
+    await rows(
+      app,
+      `CREATE FUNCTION slow_entry() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1.5); RETURN NEW; END $$`
+    );
+    await rows(
+      app,
+      `CREATE TRIGGER slow_entry BEFORE INSERT ON project_teams FOR EACH ROW EXECUTE FUNCTION slow_entry()`
+    );
+    const bind = () => bindWorkspaceProjects(app.db.db, ws, { role: 'editor', createOnDemand: false });
+    const first = bind();
+    await new Promise((r) => setTimeout(r, 500));
+    await rows(app, `UPDATE workspace_teams SET kind = 'team', project_key = NULL WHERE hub_team_id = $1`, [
+      team(80)
+    ]);
+    await bind();
+    await first;
+    await rows(app, `DROP TRIGGER slow_entry ON project_teams`);
+    await bind();
+    expect(await projectRow(app, id)).toMatchObject({ slug: 'elev', hub_team_id: null });
+    expect(await entries(app, id)).toEqual([]);
+  });
+
+  it('ensure never answers a project that no longer carries the slug asked for', async () => {
+    const { app, asOlga } = await world(15, { createOnDemand: true }, [projectTeam(214, 'old-name')]);
+    expect((await asOlga('/projects/ensure', 'POST', { slug: 'old-name' })).status).toBe(201);
+    // Between the mirror of a pass and its binding: the team carries its new key, the project not yet.
+    await rows(app, `UPDATE workspace_teams SET project_key = 'new-name' WHERE hub_team_id = $1`, [
+      team(214)
+    ]);
+    const answer = await asOlga('/projects/ensure', 'POST', { slug: 'old-name' });
+    if (answer.status !== 404) expect(answer.body.project).toMatchObject({ slug: 'old-name' });
+  });
+});
+
+describe('what a tool reads', () => {
+  it('a team of one organization is never rewritten by another organization’s answer', async () => {
+    const { app } = await world(29, false, [projectTeam(229, 'mine')]);
+    const other = person('w29-other', org(329), 'owner');
+    // Another organization's list carries the same team id under another key.
+    hub.setOrgTeams(org(329), [projectTeam(229, 'stolen')]);
+    seat(other, []);
+    await sso.ssoLogin(app, hub, other.fixture);
+    expect(
+      await rows(app, `SELECT project_key FROM workspace_teams WHERE hub_team_id = $1`, [team(229)])
+    ).toEqual([{ project_key: 'mine' }]);
+  });
+
+  it('core.projects.bind binds the one project a tool names, and hands what it changed to the recorder', async () => {
+    const { app, ws } = await world(35, false, [projectTeam(235, 'own')]);
+    const id = await insertProject(app, ws, 'own');
+    const recorded: Array<{ reason: string; bound: number }> = [];
+    const quiet = { warn() {}, info() {}, error() {}, debug() {} } as never;
+    const core = createToolProjects({
+      db: app.db.db,
+      binding: { role: 'editor', createOnDemand: false },
+      logger: quiet,
+      record: async (_ws, report, by) => {
+        recorded.push({ reason: by.reason, bound: report.bound.length });
+      }
+    });
+    const report = await core.bind(ws, { projectId: id });
+    expect(report.bound).toEqual([{ projectId: id, slug: 'own', hubTeamId: team(235), replacedRole: null }]);
+    expect(await projectRow(app, id)).toMatchObject({ hub_team_id: team(235) });
+    expect(recorded).toEqual([{ reason: 'tool', bound: 1 }]);
+    // A tool that binds nothing: an empty report, nothing bound, nothing recorded.
+    const other = await insertProject(app, ws, 'own-two');
+    const none = createToolProjects({ db: app.db.db, binding: null, logger: quiet });
+    expect(await none.bind(ws, { projectId: other })).toMatchObject({ bound: [], entries: 0 });
+  });
+
+  it('the export carries the slug, the binding, and the kind and key of a team', async () => {
+    const { app, ws, olga, asOlga } = await world(38, {}, [projectTeam(238, 'exported')]);
+    await asOlga('/projects', 'POST', { name: 'E', slug: 'exported' });
+    const res = await app.app.request('/api/v1/workspace/export', {
+      headers: { cookie: olga.cookie, 'x-workspace-id': ws, 'x-forwarded-for': sso.nextIp() }
+    });
+    expect(res.status).toBe(200);
+    const zip = new AdmZip(Buffer.from(await res.arrayBuffer()));
+    expect(JSON.parse(zip.readAsText('projects.json'))[0]).toMatchObject({
+      slug: 'exported',
+      hubTeamId: team(238)
+    });
+    expect(JSON.parse(zip.readAsText('teams.json'))[0]).toMatchObject({
+      kind: 'project',
+      projectKey: 'exported'
+    });
+  });
+
+  it('a loop of misses calls the hub once, not once per miss', async () => {
+    const { asOlga } = await world(40, { createOnDemand: true }, []);
+    await asOlga('/projects');
+    const before = hub.orgsRequests.length;
+    for (let i = 0; i < 6; i++) {
+      expect((await asOlga('/projects/ensure', 'POST', { slug: `none-${i}` })).status).toBe(404);
+    }
+    expect(hub.orgsRequests.length - before).toBeLessThanOrEqual(2);
+  });
+
+  it('a project made on demand emits project.created', async () => {
+    const { app, ws, olga } = await world(46, false, [projectTeam(246, 'hooked')]);
+    const [me] = await rows(app, `SELECT id FROM "user" WHERE email = $1`, [olga.fixture.email]);
+    const seen: string[] = [];
+    const outcome = await ensureProject(
+      app.db.db,
+      {
+        userId: me.id,
+        workspaceId: ws,
+        role: 'owner',
+        origin: 'hub',
+        accountRef: org(46),
+        email: '',
+        name: '',
+        via: 'session'
+      } as never,
+      'hooked',
+      { role: 'editor', createOnDemand: true },
+      {
+        webhooks: {
+          emit: async (_tx: unknown, event: { type: string }) => void seen.push(event.type)
+        } as never
+      }
+    );
+    expect(outcome.kind).toBe('created');
+    expect(seen).toEqual(['project.created']);
+  });
+});

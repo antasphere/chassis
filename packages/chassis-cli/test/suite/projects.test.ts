@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { CliIo } from '@antasphere/chassis-cli';
+import { resolveProject, type CliIo } from '@antasphere/chassis-cli';
 import { cli, run } from '@chassis-cli-test/host';
 
 // The literals that spell the tool come from the host (its identity).
@@ -666,6 +666,19 @@ describe(`${bin} projects`, () => {
     expect(await run(['projects', 'ensure', 'atlas', ...WIRED], found.io)).toBe(0);
     expect(found.out()).toContain('Project "Atlas" is there.');
     expect(found.out()).toContain('slug:        atlas');
+  });
+
+  it('resolveProject, the resolver a tool’s own commands call, asks for the reference as given', async () => {
+    const asked: string[] = [];
+    const client = {
+      resolveProject: async (ref: string) => {
+        asked.push(ref);
+        return BOUND;
+      }
+    } as unknown as Parameters<typeof resolveProject>[0];
+    expect(await resolveProject(client, 'atlas')).toBe(BOUND);
+    await resolveProject(client, '0b0f6a8e-5a52-4f0e-9c58-0d6a4f2d1c11');
+    expect(asked).toEqual(['atlas', '0b0f6a8e-5a52-4f0e-9c58-0d6a4f2d1c11']);
   });
 
   it('ensure --json prints { project, created } byte-exactly', async () => {
