@@ -833,6 +833,9 @@ describe('a tool with a guard, a role of its own and no creation on demand', () 
   const LATER = projectTeam(62, 'later');
   const RACY = projectTeam(63, 'racy');
   const ELSEWHERE = projectTeam(64, 'elsewhere');
+  const READY = projectTeam(65, 'ready');
+  /** What the guard answers for `ready`: a condition of the tool's own, false at first. */
+  let readyOk = false;
   const asked: string[] = [];
 
   beforeAll(async () => {
@@ -855,6 +858,7 @@ describe('a tool with a guard, a role of its own and no creation on demand', () 
               ]);
               return true;
             }
+            if (candidate.slug === 'ready') return readyOk;
             return candidate.slug === 'proven' || candidate.slug === 'later';
           }
         }
@@ -932,6 +936,34 @@ describe('a tool with a guard, a role of its own and no creation on demand', () 
     // and changes nothing.
     expect(asked).toContain('racy');
     expect(await projectRow(guarded, racy.id as string)).toMatchObject({ hub_team_id: ELSEWHERE.id });
+  });
+
+  it('ensure gives an existing unbound project its chance to bind before it answers', async () => {
+    const ws = await workspaceIdOf(guarded, ORG_GUARD);
+    const asRae = call(guarded, rae, ws);
+    const asSam = call(guarded, sam, ws);
+    const teams = [YES, NO, LATER, RACY, ELSEWHERE, READY];
+    hub.setOrgTeams(ORG_GUARD, teams);
+    seat(sam, teams);
+    await pass(guarded, sam);
+    // The team is mirrored and Sam sits in it; the guard still says no.
+    const ready = await readJson(
+      await asRae('/projects', { method: 'POST', body: { name: 'Y', slug: 'ready' } })
+    );
+    expect(ready).toMatchObject({ hubTeamId: null });
+    const ensure = () => asSam('/projects/ensure', { method: 'POST', body: { slug: 'ready' } });
+    expect((await ensure()).status).toBe(404);
+
+    // The tool's own condition turns true, and no pass runs in between: this
+    // tool creates nothing on demand, so ensure takes no second look at the
+    // hub. Its own binding of the one project is what lets Sam in.
+    readyOk = true;
+    const res = await ensure();
+    expect(res.status).toBe(200);
+    expect(await readJson(res)).toMatchObject({
+      created: false,
+      project: { id: ready.id, slug: 'ready', hubTeamId: READY.id, myRole: 'viewer' }
+    });
   });
 });
 
