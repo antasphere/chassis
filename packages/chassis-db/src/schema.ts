@@ -542,6 +542,23 @@ export const projects = pgTable(
       .notNull()
       .references(() => workspaces.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
+    /**
+     * The project's SLUG (chassis 2.3.0): the short name a command line and an
+     * agent use in place of the id, lowercase words joined by single dashes,
+     * unique in its workspace when set. NULL = a project nobody named. In a
+     * hub-managed workspace it is also what ties the project to its PROJECT
+     * TEAM at the hub: the team whose `project_key` equals it
+     * (`projects/binding.ts`).
+     */
+    slug: text('slug'),
+    /**
+     * The hub id of the project team this project is BOUND to, or NULL. Set
+     * and cleared by the binding alone (`projects/binding.ts`), never by a
+     * route's body: a bound project holds one managed `project_teams` entry
+     * for that team, and its slug follows the team's key. The id, not the
+     * key, is what survives a rename at the hub.
+     */
+    hubTeamId: text('hub_team_id'),
     description: text('description'),
     metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
     archivedAt: timestamp('archived_at', { withTimezone: true }),
@@ -551,7 +568,15 @@ export const projects = pgTable(
   },
   (t) => [
     // Serves the keyset list (workspace_id, created_at DESC, id DESC).
-    index('projects_workspace_created_id_idx').on(t.workspaceId, t.createdAt, t.id)
+    index('projects_workspace_created_id_idx').on(t.workspaceId, t.createdAt, t.id),
+    // One project per slug in a workspace; a project without a slug is free.
+    uniqueIndex('projects_workspace_slug_uniq')
+      .on(t.workspaceId, t.slug)
+      .where(sql`${t.slug} IS NOT NULL`),
+    // One project per project team: a hub team binds to one project at most.
+    uniqueIndex('projects_hub_team_uniq')
+      .on(t.hubTeamId)
+      .where(sql`${t.hubTeamId} IS NOT NULL`)
   ]
 );
 
@@ -621,6 +646,9 @@ export const projectMembers = pgTable(
  * own. What it does hold is a place on a project (`project_teams`, ADR 026),
  * which its members inherit through the one access rule.
  */
+export const workspaceTeamKinds = ['team', 'project'] as const;
+export type WorkspaceTeamKind = (typeof workspaceTeamKinds)[number];
+
 export const workspaceTeams = pgTable(
   'workspace_teams',
   {
@@ -632,6 +660,16 @@ export const workspaceTeams = pgTable(
     hubTeamId: text('hub_team_id'),
     slug: text('slug').notNull(),
     name: text('name').notNull(),
+    /**
+     * The hub's KIND of the team (chassis 2.3.0): `project` for a project's
+     * team, the one a project of the same key binds to; `team` for every
+     * other, and for every team the tool owns. Written by the reconciler from
+     * the hub's answer, and only when the hub sends it: a hub that predates
+     * kinds leaves the stored value alone.
+     */
+    kind: text('kind', { enum: workspaceTeamKinds }).notNull().default('team'),
+    /** The project's key at the hub, set if and only if `kind` is `project`. */
+    projectKey: text('project_key'),
     createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
@@ -642,7 +680,14 @@ export const workspaceTeams = pgTable(
     uniqueIndex('workspace_teams_workspace_slug_local_uniq')
       .on(t.workspaceId, t.slug)
       .where(sql`${t.hubTeamId} IS NULL`),
-    index('workspace_teams_workspace_idx').on(t.workspaceId)
+    index('workspace_teams_workspace_idx').on(t.workspaceId),
+    // The binding's lookup: "the project team of this key in this workspace".
+    index('workspace_teams_workspace_project_key_idx')
+      .on(t.workspaceId, t.projectKey)
+      .where(sql`${t.projectKey} IS NOT NULL`),
+    check('workspace_teams_kind_check', sql`${t.kind} IN ('team', 'project')`),
+    // A key without the kind, or the kind without a key, is a row the binding could misread.
+    check('workspace_teams_project_key_check', sql`(${t.kind} = 'project') = (${t.projectKey} IS NOT NULL)`)
   ]
 );
 

@@ -85,6 +85,7 @@ import { registerSsoLogoutRoutes } from './index.js';
 import { registerMemberRoutes } from './index.js';
 import { demoSessionJudge, demoSignInOn, registerDemoPassRoutes } from './index.js';
 import { registerProjectRoutes } from './index.js';
+import type { ProjectBindingRecorder, ProjectTeamsBinding } from '../projects/binding.js';
 import { registerTeamRoutes } from './index.js';
 import { registerWebhookRoutes } from './webhooks.js';
 import { registerConnectionRoutes } from './connections.js';
@@ -297,6 +298,12 @@ export interface ApiDeps<
    * Absent on oss: `/me` never carries the key.
    */
   hubDeniedOrgs?: ((userId: string) => Array<{ id: string; name: string }>) | undefined;
+  /** The tool's `projectTeams` slot, resolved by boot (chassis 2.3.0); null = the tool binds nothing. */
+  projectTeams: ProjectTeamsBinding | null;
+  /** Cloud only: `ensure`'s forced pass of the caller's own reconcile, throttled by boot. undefined on oss. */
+  refreshCallerProjects?: ((userId: string) => Promise<void>) | undefined;
+  /** Cloud only: audits and counts a binding made inside a request (the reconciler's own recorder). undefined on oss. */
+  recordProjectBindings?: ProjectBindingRecorder | undefined;
   /**
    * Cloud edition only: the reconciler's cached, single-flight, throttled
    * pass (`reconcile(userId)`, the live gate's own call), run by the
@@ -1449,7 +1456,15 @@ export function createApiApp<
   // Projects: a subgroup of the workspace with its own members. Deliberately
   // handed NO `hubManaged`: project membership is the tool's own on both
   // editions, picked among the workspace's existing members.
-  registerProjectRoutes(api, { db, webhooks: deps.webhooks });
+  registerProjectRoutes(api, {
+    db,
+    webhooks: deps.webhooks,
+    projectTeams: deps.projectTeams,
+    hubManageUrl: hubManaged?.manageUrl,
+    refreshCaller: deps.refreshCallerProjects,
+    recordBindings: deps.recordProjectBindings,
+    logger
+  });
   registerAuditRoutes(api, db);
   registerExportRoutes(api, {
     db,
@@ -1460,6 +1475,7 @@ export function createApiApp<
     clientIp,
     logger,
     workspaceExportRoute: tool.scopes.contractRoutes.workspaceExportRoute,
+    projectsBind: deps.projectTeams !== null,
     // The tool's export entries, bound to its domain once, here. No slot: no field.
     ...(tool.api.exportEntries ? { exportEntries: tool.api.exportEntries(deps.domain) } : {})
   });

@@ -101,6 +101,86 @@ export async function projectOrgMembership(
   return { workspaceId: ws.id, memberId: member.id };
 }
 
+/** One team of the hub as a projection writes it (`HubTeam`, the hub client's shape). */
+export interface ProjectedHubTeam {
+  id: string;
+  slug: string;
+  name: string;
+  /** Undefined = the hub did not say: the stored kind and key stay as they are. */
+  kind?: 'team' | 'project' | undefined;
+  projectKey?: string | null | undefined;
+}
+
+/**
+ * The ONE upsert of the hub's teams into a workspace, shared by the two
+ * projections below so they write byte-identical rows. By hub id: slug and
+ * name follow the hub, `updated_at` moves on drift only, never across
+ * organizations. The KIND and the project key follow the hub too, but only
+ * for a team the hub gave a kind for: a team read from a hub that predates
+ * kinds is inserted as an ordinary team and, once stored, keeps whatever kind
+ * it holds (chassis 2.3.0; an older hub binds nothing and unbinds nothing).
+ */
+async function upsertHubTeams(
+  db: DbConn,
+  workspaceId: string,
+  teams: ReadonlyArray<ProjectedHubTeam>
+): Promise<void> {
+  const said = teams.filter((team) => team.kind !== undefined);
+  const silent = teams.filter((team) => team.kind === undefined);
+  if (silent.length > 0) {
+    await db
+      .insert(workspaceTeams)
+      .values(silent.map((team) => ({ workspaceId, hubTeamId: team.id, slug: team.slug, name: team.name })))
+      .onConflictDoUpdate({
+        target: workspaceTeams.hubTeamId,
+        set: {
+          slug: sql`excluded.slug`,
+          name: sql`excluded.name`,
+          updatedAt: sql`now()`
+        },
+        // Renamed on drift only, and never across organizations.
+        setWhere: sql`${workspaceTeams.workspaceId} = ${workspaceId}
+          AND (${workspaceTeams.slug} IS DISTINCT FROM excluded.slug
+            OR ${workspaceTeams.name} IS DISTINCT FROM excluded.name)`
+      });
+  }
+  if (said.length > 0) {
+    await db
+      .insert(workspaceTeams)
+      .values(
+        said.map((team) => ({
+          workspaceId,
+          hubTeamId: team.id,
+          slug: team.slug,
+          name: team.name,
+          ...kindColumns(team)
+        }))
+      )
+      .onConflictDoUpdate({
+        target: workspaceTeams.hubTeamId,
+        set: {
+          slug: sql`excluded.slug`,
+          name: sql`excluded.name`,
+          kind: sql`excluded.kind`,
+          projectKey: sql`excluded.project_key`,
+          updatedAt: sql`now()`
+        },
+        setWhere: sql`${workspaceTeams.workspaceId} = ${workspaceId}
+          AND (${workspaceTeams.slug} IS DISTINCT FROM excluded.slug
+            OR ${workspaceTeams.name} IS DISTINCT FROM excluded.name
+            OR ${workspaceTeams.kind} IS DISTINCT FROM excluded.kind
+            OR ${workspaceTeams.projectKey} IS DISTINCT FROM excluded.project_key)`
+      });
+  }
+}
+
+/** The two columns of a kind, kept together: a project team without a key is an ordinary team (the table's CHECK). */
+function kindColumns(team: ProjectedHubTeam): { kind: 'team' | 'project'; projectKey: string | null } {
+  return team.kind === 'project' && typeof team.projectKey === 'string' && team.projectKey !== ''
+    ? { kind: 'project', projectKey: team.projectKey }
+    : { kind: 'team', projectKey: null };
+}
+
 /**
  * The person's team seats in ONE projected workspace, as the hub asserted
  * them in this pass (`GET /orgs`' per-org `teams`: the caller's own, never
@@ -120,28 +200,14 @@ export interface TeamSeatsProjection {
   workspaceId: string;
   /** The person's membership row in it — the seat rides on it. */
   memberId: string;
-  teams: ReadonlyArray<{ id: string; slug: string; name: string }>;
+  teams: ReadonlyArray<ProjectedHubTeam>;
 }
 
 export async function projectTeamSeats(db: DbConn, projection: TeamSeatsProjection): Promise<void> {
   const { workspaceId, memberId, teams } = projection;
   const seatTeamIds: string[] = [];
   if (teams.length > 0) {
-    await db
-      .insert(workspaceTeams)
-      .values(teams.map((team) => ({ workspaceId, hubTeamId: team.id, slug: team.slug, name: team.name })))
-      .onConflictDoUpdate({
-        target: workspaceTeams.hubTeamId,
-        set: {
-          slug: sql`excluded.slug`,
-          name: sql`excluded.name`,
-          updatedAt: sql`now()`
-        },
-        // Renamed on drift only, and never across organizations.
-        setWhere: sql`${workspaceTeams.workspaceId} = ${workspaceId}
-          AND (${workspaceTeams.slug} IS DISTINCT FROM excluded.slug
-            OR ${workspaceTeams.name} IS DISTINCT FROM excluded.name)`
-      });
+    await upsertHubTeams(db, workspaceId, teams);
     const rows = await db
       .select({ id: workspaceTeams.id })
       .from(workspaceTeams)
@@ -200,7 +266,7 @@ export async function projectTeamSeats(db: DbConn, projection: TeamSeatsProjecti
 export interface OrgTeamsProjection {
   /** The projected workspace (from `projectOrgMembership`). */
   workspaceId: string;
-  teams: ReadonlyArray<{ id: string; slug: string; name: string }>;
+  teams: ReadonlyArray<ProjectedHubTeam>;
   /** False when the list is a prefix: nothing is deleted then. Default true. */
   complete?: boolean | undefined;
   /**
@@ -216,20 +282,7 @@ export interface OrgTeamsProjection {
 export async function projectOrgTeams(db: DbConn, projection: OrgTeamsProjection): Promise<void> {
   const { workspaceId, teams } = projection;
   if (teams.length > 0) {
-    await db
-      .insert(workspaceTeams)
-      .values(teams.map((team) => ({ workspaceId, hubTeamId: team.id, slug: team.slug, name: team.name })))
-      .onConflictDoUpdate({
-        target: workspaceTeams.hubTeamId,
-        set: {
-          slug: sql`excluded.slug`,
-          name: sql`excluded.name`,
-          updatedAt: sql`now()`
-        },
-        setWhere: sql`${workspaceTeams.workspaceId} = ${workspaceId}
-          AND (${workspaceTeams.slug} IS DISTINCT FROM excluded.slug
-            OR ${workspaceTeams.name} IS DISTINCT FROM excluded.name)`
-      });
+    await upsertHubTeams(db, workspaceId, teams);
   }
   if (projection.complete === false) return;
   const readAt = projection.readAt ?? new Date();

@@ -131,6 +131,7 @@ function teamLines(t: Team): string {
     `  members:  ${t.membersCount}\n` +
     `  yours:    ${t.isMember ? 'yes' : 'no'}\n` +
     (t.hubTeamId ? `  managed:  on the Antasphere account site\n` : '') +
+    (t.kind === 'project' && t.projectKey ? `  project:  ${t.projectKey} (the team of that project)\n` : '') +
     `  created:  ${t.createdAt}\n`
   );
 }

@@ -67,3 +67,6 @@ is a dependency", says how a tool installs, upgrades and contributes. In short:
 - [Hub scopes and hub calls](docs/hub-scopes-and-calls.md): asking the hub for one more scope at
   sign-in (`hubScopes`), and calling the hub's API as a person (`core.hub.request`), with the
   deploy-order rule.
+- [Project slugs and project teams](docs/project-slugs-and-teams.md): a project called by its slug
+  everywhere, bound by the chassis to the hub's project team of that name (`projectTeams`), and
+  `ensure` for a project named on a command line.

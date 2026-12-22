@@ -1,5 +1,6 @@
 import type { Command } from 'commander';
 import { PlatformApiError, type ChassisClient, type ListParams } from '@antasphere/chassis-sdk';
+import { isProjectSlug, PROJECT_SLUG_MAX_LENGTH } from '@antasphere/chassis-contract';
 import type {
   Project,
   ProjectCreate,
@@ -18,6 +19,11 @@ import { resolveTeam, teamName } from './teams.js';
  * members and three roles (viewer < editor < manager). The chassis owns the
  * concept, so these commands spell no tool and no resource — what a project
  * HOLDS is the tool's own group's business.
+ *
+ * `<project>` is the project's slug or its id, everywhere (chassis 2.3.0):
+ * the server reads either in the same place, so nothing is looked up here.
+ * A tool's own command that takes a project gets the same rule from
+ * `resolveProject` below.
  *
  * Every refusal the server has a code for is turned into a sentence here
  * (`explainProjectRefusal`): the wire messages are correct but terse, and the
@@ -44,6 +50,14 @@ function parseRole(value: string): ProjectRole {
 function parseArchivedFilter(value: string): ProjectsArchivedFilter {
   if (value === 'false' || value === 'true' || value === 'all') return value;
   throw new CliUsageError(`Unknown --archived value "${value}" — one of false, true, all.`);
+}
+
+/** A slug, checked here so a typo is a usage error naming the rule, never a 400. */
+function parseSlug(value: string): string {
+  if (isProjectSlug(value)) return value;
+  throw new CliUsageError(
+    `"${value}" is not a slug — lowercase letters, digits and single hyphens, ${PROJECT_SLUG_MAX_LENGTH} characters at most, and not shaped like an id.`
+  );
 }
 
 /** `--metadata <json>`: a JSON OBJECT, the opaque seam the contract defines. */
@@ -109,6 +123,8 @@ export function explainProjectRefusal(e: PlatformApiError, what: ProjectLookup):
       return 'This project is archived and read-only. Unarchive it first to change it.';
     case 'project_not_archived':
       return 'This project is not archived, so there is nothing to unarchive.';
+    case 'project_not_bound':
+      return 'This project is bound to no team, so there is nothing to release.';
     case 'already_member':
       return what === 'workspace-team'
         ? 'That team is already a member of this project. Change its role with `members role --team` instead.'
@@ -117,6 +133,22 @@ export function explainProjectRefusal(e: PlatformApiError, what: ProjectLookup):
       return what === 'project-team'
         ? 'That team is not a member of this project.'
         : 'No team of this workspace matches — check the slug or id.';
+    case 'slug_taken': {
+      // The server names the holder when the caller reads it.
+      const held = (e.details as { heldBy?: { id?: unknown; name?: unknown } } | undefined)?.heldBy;
+      return typeof held?.id === 'string' && typeof held.name === 'string'
+        ? `Another project of this workspace already has that slug: "${held.name}" (${held.id}).`
+        : 'Another project of this workspace already has that slug.';
+    }
+    case 'slug_restricted':
+      return 'In a workspace the Antasphere account site manages, only an owner or an admin gives a project its slug. To get the project of a team you are in, run `projects ensure <slug>`.';
+    case 'managed_by_hub': {
+      const url = (e.details as { manageUrl?: unknown } | undefined)?.manageUrl;
+      const where = typeof url === 'string' && url ? `: ${url}` : '.';
+      return what === 'project-team'
+        ? `That team is the project's own team: its entry and its role come from the Antasphere account site and are not changed here. Its people are managed there${where}`
+        : `This project is bound to its team on the Antasphere account site, and its slug follows that team's. Rename the project there${where}`;
+    }
     case 'member_not_found':
       return what === 'workspace-member'
         ? 'No active member of this workspace matches — check the user id or email. Only a member of the workspace can join a project.'
@@ -125,6 +157,29 @@ export function explainProjectRefusal(e: PlatformApiError, what: ProjectLookup):
       return 'That person is a guest of the workspace, and a guest cannot be a project member. Invite them as a workspace member first.';
     default:
       return null;
+  }
+}
+
+/**
+ * `ensure` answers 404 for three things it must not tell apart (no project
+ * team of that name, one the caller does not sit in, a tool that creates
+ * nothing on demand), so the sentence names all three.
+ */
+async function explainedEnsure<T>(slug: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (e) {
+    if (e instanceof PlatformApiError && e.code === 'not_found') {
+      throw new CliApiRefusal(
+        `No project "${slug}" for you here. Either it does not exist and this tool creates none on demand, or no project team of that name exists on the Antasphere account site, or you are not in it.`,
+        e.status
+      );
+    }
+    if (e instanceof PlatformApiError) {
+      const line = explainProjectRefusal(e, 'project');
+      if (line) throw new CliApiRefusal(line, e.status);
+    }
+    throw e;
   }
 }
 
@@ -141,12 +196,42 @@ async function explained<T>(what: ProjectLookup, run: () => Promise<T>): Promise
   }
 }
 
+/**
+ * The project a reference names: its slug or its id, read by the server. For
+ * a tool's OWN commands that take a project (`--project <project>`): call
+ * this, then the tool's routes with `project.id`. A reference that names
+ * nothing the caller reads is the same sentence the chassis verbs print.
+ */
+export async function resolveProject(client: ChassisClient<string>, ref: string): Promise<Project> {
+  return explained('project', () => client.resolveProject(ref));
+}
+
+/**
+ * The entry of a bound project's own team in its members list (`managed`),
+ * read page after page; null when the list holds none.
+ */
+async function ownTeamOf(
+  client: ChassisClient<string>,
+  projectId: string
+): Promise<{ name: string; membersCount: number; role: ProjectRole } | null> {
+  for (let cursor: string | undefined; ;) {
+    const page = await client.projectMembers(projectId, { limit: 100, ...(cursor ? { cursor } : {}) });
+    for (const m of page.members) {
+      if (m.kind === 'team' && m.managed) return { name: m.name, membersCount: m.membersCount, role: m.role };
+    }
+    if (!page.nextCursor) return null;
+    cursor = page.nextCursor;
+  }
+}
+
 /** One project, as the human sees it. */
 function projectLines(p: Project): string {
   const metadataKeys = Object.keys(p.metadata);
   return (
     `${p.name}${p.archivedAt ? '  [archived]' : ''}\n` +
     `  id:          ${p.id}\n` +
+    (p.slug ? `  slug:        ${p.slug}\n` : '') +
+    (p.hubTeamId ? `  team:        its own team on the Antasphere account site\n` : '') +
     `  your role:   ${p.myRole}\n` +
     `  members:     ${p.memberCount}\n` +
     (p.description ? `  description: ${p.description}\n` : '') +
@@ -162,7 +247,7 @@ const article = (role: string) => (/^[aeiou]/i.test(role) ? 'an' : 'a');
 /** One member, a person or a team, as the human sees it. */
 function memberLine(m: ProjectMember): string {
   if (m.kind === 'team') {
-    return `team ${teamName(m)} (${m.slug}) is ${article(m.role)} ${m.role} of this project for its ${m.membersCount} member${m.membersCount === 1 ? '' : 's'} (team ${m.teamId}).\n`;
+    return `team ${teamName(m)} (${m.slug}) is ${article(m.role)} ${m.role} of this project for its ${m.membersCount} member${m.membersCount === 1 ? '' : 's'} (team ${m.teamId})${m.managed ? ", the project's own team" : ''}.\n`;
   }
   return `${m.name} <${m.email}> is ${article(m.role)} ${m.role} of this project (user ${m.userId}).\n`;
 }
@@ -212,6 +297,7 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
           table(
             rows.map((p) => [
               p.id,
+              p.slug ?? '-',
               p.myRole,
               `${p.memberCount} member${p.memberCount === 1 ? '' : 's'}`,
               `${p.name}${p.archivedAt ? '  [archived]' : ''}`
@@ -226,8 +312,8 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
 
   // ── projects get ──────────────────────────────────────────────────────────
   projects
-    .command('get <id>')
-    .description('Show one project, with your own role on it')
+    .command('get <project>')
+    .description('Show one project (its slug or its id), with your own role on it')
     .action(async (id: string, _opts, cmd: Command) => {
       const ctx = resolveContext(cmd, io);
       await requireApiKey(ctx);
@@ -240,26 +326,53 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
   projects
     .command('create <name>')
     .description('Create a project; you become its first manager')
+    .option('--slug <slug>', 'the name the project is called by in commands (lowercase, digits, hyphens)')
     .option('--description <text>', 'what the project is for')
     .option('--metadata <json>', 'a JSON object of your own, opaque to the server')
-    .action(async (name: string, opts: { description?: string; metadata?: string }, cmd: Command) => {
+    .action(
+      async (
+        name: string,
+        opts: { slug?: string; description?: string; metadata?: string },
+        cmd: Command
+      ) => {
+        const ctx = resolveContext(cmd, io);
+        await requireApiKey(ctx);
+        const body: ProjectCreate = {
+          name,
+          ...(opts.slug !== undefined ? { slug: parseSlug(opts.slug) } : {}),
+          ...(opts.description !== undefined ? { description: opts.description } : {}),
+          ...(opts.metadata !== undefined ? { metadata: parseMetadata(opts.metadata) } : {})
+        };
+        const project = await explained('project', () => ctx.client.createProject(body));
+        if (ctx.json) return printJson(io, project);
+        io.out.write(`Created project "${project.name}".\n${projectLines(project)}`);
+      }
+    );
+
+  // ── projects ensure ───────────────────────────────────────────────────────
+  projects
+    .command('ensure <slug>')
+    .description(
+      'Get the project of a slug, creating it from its team on the Antasphere account site when it is missing and the tool allows it'
+    )
+    .action(async (slug: string, _opts, cmd: Command) => {
+      const parsed = parseSlug(slug);
       const ctx = resolveContext(cmd, io);
       await requireApiKey(ctx);
-      const body: ProjectCreate = {
-        name,
-        ...(opts.description !== undefined ? { description: opts.description } : {}),
-        ...(opts.metadata !== undefined ? { metadata: parseMetadata(opts.metadata) } : {})
-      };
-      const project = await explained('project', () => ctx.client.createProject(body));
-      if (ctx.json) return printJson(io, project);
-      io.out.write(`Created project "${project.name}".\n${projectLines(project)}`);
+      const result = await explainedEnsure(parsed, () => ctx.client.ensureProject(parsed));
+      if (ctx.json) return printJson(io, result);
+      io.out.write(
+        `${result.created ? 'Created project' : 'Project'} "${result.project.name}"${result.created ? ' from its team' : ' is there'}.\n${projectLines(result.project)}`
+      );
     });
 
   // ── projects update ───────────────────────────────────────────────────────
   projects
-    .command('update <id>')
-    .description("Change a project's name, description or metadata (manager)")
+    .command('update <project>')
+    .description("Change a project's name, slug, description or metadata (manager)")
     .option('--name <name>', 'rename the project')
+    .option('--slug <slug>', 'give the project a slug, or change it')
+    .option('--clear-slug', 'remove the slug', false)
     .option('--description <text>', 'replace the description')
     .option('--clear-description', 'remove the description', false)
     .option('--metadata <json>', 'replace the whole metadata object (a JSON object)')
@@ -268,6 +381,8 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
         id: string,
         opts: {
           name?: string;
+          slug?: string;
+          clearSlug: boolean;
           description?: string;
           clearDescription: boolean;
           metadata?: string;
@@ -277,8 +392,16 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
         if (opts.description !== undefined && opts.clearDescription) {
           throw new CliUsageError('Pass either --description <text> or --clear-description, not both.');
         }
+        if (opts.slug !== undefined && opts.clearSlug) {
+          throw new CliUsageError('Pass either --slug <slug> or --clear-slug, not both.');
+        }
         const patch: ProjectUpdate = {
           ...(opts.name !== undefined ? { name: opts.name } : {}),
+          ...(opts.clearSlug
+            ? { slug: null }
+            : opts.slug !== undefined
+              ? { slug: parseSlug(opts.slug) }
+              : {}),
           ...(opts.clearDescription
             ? { description: null }
             : opts.description !== undefined
@@ -288,7 +411,7 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
         } as ProjectUpdate;
         if (Object.keys(patch).length === 0) {
           throw new CliUsageError(
-            'Nothing to change — pass --name, --description, --clear-description or --metadata.'
+            'Nothing to change — pass --name, --slug, --clear-slug, --description, --clear-description or --metadata.'
           );
         }
         const ctx = resolveContext(cmd, io);
@@ -301,7 +424,7 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
 
   // ── projects archive / unarchive ──────────────────────────────────────────
   projects
-    .command('archive <id>')
+    .command('archive <project>')
     .description('Archive a project: out of the default list and read-only (manager). Never deleted')
     .action(async (id: string, _opts, cmd: Command) => {
       const ctx = resolveContext(cmd, io);
@@ -314,7 +437,7 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
     });
 
   projects
-    .command('unarchive <id>')
+    .command('unarchive <project>')
     .description('Bring an archived project back (manager)')
     .action(async (id: string, _opts, cmd: Command) => {
       const ctx = resolveContext(cmd, io);
@@ -322,6 +445,45 @@ export function registerProjectCommands<TClient extends ChassisClient<string>>(
       const project = await explained('project', () => ctx.client.unarchiveProject(id));
       if (ctx.json) return printJson(io, project);
       io.out.write(`Unarchived "${project.name}". It is writable again.\n`);
+    });
+
+  // ── projects release ──────────────────────────────────────────────────────
+  // The exit from a binding for one project. Without --yes nothing is
+  // changed: the command reads the project and its own team, and says which
+  // team loses its way in, so the person confirms a name and not an id.
+  projects
+    .command('release <project>')
+    .description(
+      'Release a bound project from its team on the Antasphere account site: the team loses its way in, the project loses its slug and stays (workspace owner or admin)'
+    )
+    .option('--yes', 'confirm the release', false)
+    .action(async (ref: string, opts: { yes: boolean }, cmd: Command) => {
+      const ctx = resolveContext(cmd, io);
+      await requireApiKey(ctx);
+      if (!opts.yes) {
+        const project = await explained('project', () => ctx.client.project(ref));
+        if (project.hubTeamId === null) {
+          throw new CliUsageError(`"${project.name}" is bound to no team, so there is nothing to release.`);
+        }
+        const team = await explained('project', () => ownTeamOf(ctx.client, project.id));
+        const who = team
+          ? `its team "${team.name}" (${team.membersCount} ${team.membersCount === 1 ? 'member' : 'members'}, ${team.role})`
+          : 'its team';
+        throw new CliUsageError(
+          `Releasing "${project.name}" takes ${who} off the project and clears its slug${project.slug ? ` "${project.slug}"` : ''}: the people of that team keep only the access they hold in their own name. The project and its content stay. On a tool that creates projects on demand, the slug may be taken by a new project the next time a person of that team asks for it. Rerun with --yes to release it.`
+        );
+      }
+      const result = await explained('project', () => ctx.client.releaseProject(ref));
+      if (ctx.json) return printJson(io, result);
+      const { project, released } = result;
+      const from = released.team ? `its team "${released.team.name}"` : 'its team';
+      const held = released.role ? `, which held ${released.role}` : '';
+      const again = released.slug
+        ? ` To bind it again, give it the slug again (\`projects update ${project.id} --slug ${released.slug}\`); a tool that creates projects on demand may give that slug to a new project first, at the next \`projects ensure ${released.slug}\`.`
+        : '';
+      io.out.write(
+        `Released "${project.name}" from ${from}${held}. It has no slug and is bound to no team.${again}\n`
+      );
     });
 
   // ── projects members ──────────────────────────────────────────────────────

@@ -1,3 +1,4 @@
+import { isProjectSlug } from '@antasphere/chassis-contract';
 import { workspaceRoles, type WorkspaceRole } from '@antasphere/chassis-db';
 import type { Logger } from '../logger.js';
 import type { GrantAccess, HubGrantService } from './hub-grant.js';
@@ -54,6 +55,16 @@ export interface HubTeam {
   id: string;
   slug: string;
   name: string;
+  /**
+   * The hub's kind of the team (chassis 2.3.0): `project` for a project's
+   * team, `team` for every other. UNDEFINED when the hub did not say (a hub
+   * that predates kinds): the projection then leaves the stored kind alone,
+   * so an older hub, or one rolled back for an hour, binds nothing and
+   * unbinds nothing.
+   */
+  kind?: 'team' | 'project' | undefined;
+  /** The project's key, set if and only if `kind` is `project`. */
+  projectKey?: string | null | undefined;
 }
 
 /**
@@ -189,7 +200,13 @@ export function parseTeams(raw: unknown, logger: Logger): HubTeam[] {
   const teams: HubTeam[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
-    const team = (item ?? {}) as { id?: unknown; slug?: unknown; name?: unknown };
+    const team = (item ?? {}) as {
+      id?: unknown;
+      slug?: unknown;
+      name?: unknown;
+      kind?: unknown;
+      projectKey?: unknown;
+    };
     if (typeof team.id !== 'string' || !UUID_RE.test(team.id)) {
       logger.warn('hub /orgs carried a team without a valid id — entry dropped');
       continue;
@@ -199,10 +216,38 @@ export function parseTeams(raw: unknown, logger: Logger): HubTeam[] {
     teams.push({
       id: team.id,
       slug: typeof team.slug === 'string' ? team.slug : '',
-      name: typeof team.name === 'string' ? team.name : ''
+      name: typeof team.name === 'string' ? team.name : '',
+      ...parseTeamKind(team, logger)
     });
   }
   return teams;
+}
+
+/**
+ * The ONE place the hub's team kind is read (the wire names `kind` and
+ * `projectKey`, the contract's seam 1): a renamed field costs this function.
+ *
+ *  - no `kind` at all: the hub did not say, nothing is returned and the
+ *    stored kind stays (see `HubTeam.kind`);
+ *  - `project` with a well-formed key: a project team;
+ *  - `project` with a key that is no slug (absent, malformed, shaped like an
+ *    id): read as an ordinary team and said in the log, never bound. A key
+ *    the chassis cannot hold as a slug must not tie a project to a team;
+ *  - anything else: an ordinary team.
+ */
+function parseTeamKind(
+  team: { id?: unknown; kind?: unknown; projectKey?: unknown },
+  logger: Logger
+): Pick<HubTeam, 'kind' | 'projectKey'> | Record<string, never> {
+  if (team.kind === undefined) return {};
+  if (team.kind === 'project') {
+    if (isProjectSlug(team.projectKey)) return { kind: 'project', projectKey: team.projectKey };
+    logger.warn(
+      { hubTeamId: team.id },
+      'hub carried a project team whose key is not a slug — read as an ordinary team, nothing bound'
+    );
+  }
+  return { kind: 'team', projectKey: null };
 }
 
 /**

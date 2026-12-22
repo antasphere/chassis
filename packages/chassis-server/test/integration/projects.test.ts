@@ -315,8 +315,12 @@ describe('reading: 404 to whoever holds no grant, the role to whoever does', () 
     expect(there.status).toBe(200);
   });
 
-  it('a non-uuid id is a clean 400, never a Postgres cast error', async () => {
-    await expectError(await send('GET', '/projects/not-a-uuid', actors.owner!), 400, 'validation_error');
+  it('what is neither an id nor a slug is a clean 400, never a Postgres cast error; a slug nobody holds is a 404', async () => {
+    for (const ref of ['Not_A_Uuid', 'UPPER', 'a--b', '-lead', 'trail-', 'a'.repeat(61)]) {
+      await expectError(await send('GET', `/projects/${ref}`, actors.owner!), 400, 'validation_error');
+    }
+    // Since 2.3.0 the same place takes a project's slug: a well-formed one that names nothing is not found.
+    await expectError(await send('GET', '/projects/not-a-uuid', actors.owner!), 404, 'not_found');
   });
 });
 

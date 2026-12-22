@@ -88,6 +88,31 @@ async function rpc(key: string, method: string, params: unknown = {}) {
   return body.result;
 }
 
+/**
+ * A call whose arguments the tool's input schema refuses: the SDK answers
+ * either a protocol error or an `isError` result, by version. Both are a
+ * refusal before the handler ran.
+ */
+async function rpcRaw(key: string, name: string, args: Record<string, unknown>) {
+  const res = await app.app.request('/mcp', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      'x-forwarded-for': nextIp(),
+      authorization: `Bearer ${key}`
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: ++rpcId,
+      method: 'tools/call',
+      params: { name, arguments: args }
+    })
+  });
+  const body = await readJson(res);
+  return { refused: body.error !== undefined || body.result?.isError === true };
+}
+
 /** Parse a tool's JSON text block; an error text is not JSON → null. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function parseMaybe(text: string): any {
@@ -200,6 +225,13 @@ describe('the project and team tools are served under the host prefix', () => {
     // The team tools are reads only: shaping a team is a person's act.
     expect(byName.get(TOOL.listTeams)!.description).toContain('never through these tools');
     expect(byName.get(TOOL.addMember)!.inputSchema?.properties?.teamId).toBeDefined();
+    // A description is read on every tool, a tool that binds nothing included
+    // (`projectTeams: false`): it says what a bound project looks like, and
+    // never that the project of a slug IS bound.
+    expect(byName.get(TOOL.listTeams)!.description).toContain('a project here that is bound to such a team');
+    for (const tool of tools) {
+      expect(tool.description, `${tool.name} promises a binding`).not.toMatch(/is bound to it by the server/);
+    }
     // Archiving is a reversible switch (the same tool brings the project
     // back), so it carries no destructive flag: a host that gates
     // destructive tools must not block the restore.
@@ -267,7 +299,7 @@ describe('a manager runs the life of a project through the tools', () => {
   it('refuses an update that changes nothing, before any API call', async () => {
     const res = await callTool(managerKey, TOOL.update, { projectId });
     expect(res.isError).toBe(true);
-    expect(res.text).toContain('at least one of name, description or metadata');
+    expect(res.text).toContain('at least one of name, slug, description or metadata');
   });
 
   it('adds a member by email, and the member list shows their role', async () => {
@@ -335,6 +367,43 @@ describe('a manager runs the life of a project through the tools', () => {
     expect(back.archivedAt).toBeNull();
     const renamed = await ok(managerKey, TOOL.update, { projectId, name: 'Atlas III' });
     expect(renamed.name).toBe('Atlas III');
+  });
+});
+
+describe('a project is named by its slug as well as by its id', () => {
+  let projectId = '';
+
+  it('create takes a slug, and every tool that takes a project takes the slug', async () => {
+    const created = await ok(managerKey, TOOL.create, { name: 'Compass', slug: 'compass' });
+    expect(created).toMatchObject({ slug: 'compass', hubTeamId: null });
+    projectId = created.id;
+
+    const bySlug = await ok(managerKey, TOOL.get, { projectId: 'compass' });
+    expect(bySlug.id).toBe(projectId);
+    const members = await ok(managerKey, TOOL.listMembers, { projectId: 'compass' });
+    expect(members.members).toHaveLength(1);
+    const renamed = await ok(managerKey, TOOL.update, { projectId: 'compass', name: 'Compass II' });
+    expect(renamed).toMatchObject({ id: projectId, name: 'Compass II', slug: 'compass' });
+  });
+
+  it('update changes the slug and removes it with null; a taken slug reads as a sentence', async () => {
+    const moved = await ok(managerKey, TOOL.update, { projectId, slug: 'north' });
+    expect(moved.slug).toBe('north');
+    const gone = await callTool(managerKey, TOOL.get, { projectId: 'compass' });
+    expect(gone.isError).toBe(true);
+
+    await ok(managerKey, TOOL.create, { name: 'Other', slug: 'south' });
+    const taken = await callTool(managerKey, TOOL.update, { projectId, slug: 'south' });
+    expect(taken.isError).toBe(true);
+    expectSentence(taken.text, /slug/i);
+
+    const cleared = await ok(managerKey, TOOL.update, { projectId, slug: null });
+    expect(cleared.slug).toBeNull();
+  });
+
+  it('what is neither an id nor a slug is refused by the tool’s own input, before any API call', async () => {
+    const res = await rpcRaw(managerKey, TOOL.get, { projectId: 'Not A Slug' });
+    expect(res.refused).toBe(true);
   });
 });
 
