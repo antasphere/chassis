@@ -1247,7 +1247,7 @@ describe('what the second round of the verifier found no test for', () => {
         if (step === 'entry') await rows(app, `DELETE FROM project_teams`);
 
         await lose(app, step, times);
-        const warned: Array<{ step?: string; readsAgain?: boolean }> = [];
+        const warned: Array<{ step: string | undefined; readsAgain: boolean | undefined }> = [];
         const logger = {
           warn: (o: { step?: string; readsAgain?: boolean }) =>
             warned.push({ step: o.step, readsAgain: o.readsAgain }),
