@@ -39,6 +39,8 @@ const ORG = '23230000-aaaa-4bbb-8ccc-000000000001';
 const ORG_OLD = '23230000-aaaa-4bbb-8ccc-000000000002';
 const ORG_OFF = '23230000-aaaa-4bbb-8ccc-000000000003';
 const ORG_GUARD = '23230000-aaaa-4bbb-8ccc-000000000004';
+const ORG_ONE = '23230000-aaaa-4bbb-8ccc-000000000005';
+const ORG_TWO = '23230000-aaaa-4bbb-8ccc-000000000006';
 
 const team = (n: number) => `23230000-dddd-4eee-8fff-${String(n).padStart(12, '0')}`;
 /** A project's team, as the hub serves it: kind, key, and the slug the hub derives from the key. */
@@ -98,7 +100,12 @@ beforeAll(async () => {
   app = await createTestApp(
     await createDatabase(container, 'binding_main'),
     cloudEnv('integration-test-hub-secret-binding'),
-    { hubDials: DIALS, hubNow: now, projectTeams: { createOnDemand: true } }
+    {
+      hubDials: DIALS,
+      hubNow: now,
+      // One key the main app's guard refuses, for the ensure that must leave nothing.
+      projectTeams: { createOnDemand: true, guard: (candidate) => candidate.slug !== 'vetoed' }
+    }
   );
   await setup(app, 'Binding');
 }, 240_000);
@@ -964,6 +971,109 @@ describe('a tool with a guard, a role of its own and no creation on demand', () 
       created: false,
       project: { id: ready.id, slug: 'ready', hubTeamId: READY.id, myRole: 'viewer' }
     });
+  });
+});
+
+describe('two workspaces of one instance, and writes that cross', () => {
+  const una = person('una-one', ORG_ONE, 'owner');
+  const tao = person('tao-two', ORG_TWO, 'owner');
+  const tim = person('tim-two', ORG_TWO, 'member');
+  const TWIN = projectTeam(70, 'twin');
+  const VETOED = projectTeam(71, 'vetoed');
+  let wsOne = '';
+  let wsTwo = '';
+
+  beforeAll(async () => {
+    hub.setOrgTeams(ORG_ONE, []);
+    hub.setOrgTeams(ORG_TWO, [TWIN, VETOED]);
+    seat(una, []);
+    seat(tao, []);
+    seat(tim, [TWIN, VETOED]);
+    una.cookie = await sso.ssoLogin(app, hub, una.fixture);
+    tao.cookie = await sso.ssoLogin(app, hub, tao.fixture);
+    tim.cookie = await sso.ssoLogin(app, hub, tim.fixture);
+    wsOne = await workspaceIdOf(app, ORG_ONE);
+    wsTwo = await workspaceIdOf(app, ORG_TWO);
+  }, 120_000);
+
+  it('a project team of another workspace is no candidate, and a slug names the project of its own workspace', async () => {
+    const asUna = call(app, una, wsOne);
+    const asTao = call(app, tao, wsTwo);
+    // The team `twin` is the other organization's. Una's project of that slug binds to nothing.
+    const mine = await readJson(
+      await asUna('/projects', { method: 'POST', body: { name: 'Mine', slug: 'twin' } })
+    );
+    expect(mine).toMatchObject({ slug: 'twin', hubTeamId: null });
+    // And the guard is never asked about it: the other workspace's team is not even proposed.
+    const asked: string[] = [];
+    const report = await bindWorkspaceProjects(app.db.db, wsOne, {
+      role: 'editor',
+      createOnDemand: false,
+      guard: (candidate) => {
+        asked.push(candidate.hubTeamId);
+        return true;
+      }
+    });
+    expect(asked).toEqual([]);
+    expect(report).toMatchObject({ bound: [], refused: [] });
+    expect(await projectRow(app, mine.id as string)).toMatchObject({ hub_team_id: null });
+
+    // The same slug in the team's own workspace binds, and each reader gets their own project by it.
+    const theirs = await readJson(
+      await asTao('/projects', { method: 'POST', body: { name: 'Theirs', slug: 'twin' } })
+    );
+    expect(theirs).toMatchObject({ slug: 'twin', hubTeamId: TWIN.id });
+    expect(theirs.id).not.toBe(mine.id);
+    expect(await readJson(await asUna('/projects/twin'))).toMatchObject({ id: mine.id });
+    expect(await readJson(await asTao('/projects/twin'))).toMatchObject({ id: theirs.id });
+  });
+
+  it('an ensure the guard refuses creates nothing: 404, and no project is left behind', async () => {
+    for (const who of [tim, tao]) {
+      const res = await call(
+        app,
+        who,
+        wsTwo
+      )('/projects/ensure', { method: 'POST', body: { slug: 'vetoed' } });
+      expect(res.status).toBe(404);
+    }
+    const { rows } = await app.db.pool.query(`SELECT id FROM projects WHERE slug = 'vetoed'`);
+    expect(rows).toEqual([]);
+  });
+
+  it('a slug write that meets a binding made since its own read loses: managed_by_hub, the slug kept', async () => {
+    const asTao = call(app, tao, wsTwo);
+    const held = await readJson(
+      await asTao('/projects', { method: 'POST', body: { name: 'Held', slug: 'held' } })
+    );
+    expect(held).toMatchObject({ hubTeamId: null });
+
+    // Another writer binds the project and has not committed yet: it holds the row.
+    const other = await app.db.pool.connect();
+    try {
+      await other.query('BEGIN');
+      await other.query(`UPDATE projects SET hub_team_id = $1 WHERE id = $2`, [team(72), held.id]);
+      // The slug write reads the project unbound, then waits on that row.
+      const write = asTao('/projects/held', { method: 'PATCH', body: { slug: 'held-moved' } });
+      let waiting = false;
+      for (let i = 0; i < 200 && !waiting; i++) {
+        const { rows } = await app.db.pool.query(
+          `SELECT 1 FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' LIMIT 1`
+        );
+        waiting = rows.length > 0;
+        if (!waiting) await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(waiting, 'the slug write reached the held row').toBe(true);
+      await other.query('COMMIT');
+      const res = await write;
+      expect(res.status).toBe(403);
+      expect((await readJson(res)).error.code).toBe('managed_by_hub');
+    } finally {
+      await other.query('ROLLBACK').catch(() => undefined);
+      other.release();
+    }
+    expect(await projectRow(app, held.id as string)).toMatchObject({ slug: 'held', hub_team_id: team(72) });
   });
 });
 
