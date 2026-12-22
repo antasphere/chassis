@@ -1327,30 +1327,35 @@ describe('what the second round of the verifier found no test for', () => {
     expect((await projectRow(app, hi)).slug).toMatch(/-b$/);
   });
 
-  it('in a booted tool, core.projects.bind and core.projects.release are on record as the tool’s', async () => {
-    const { app, ws } = await world(50, {}, [projectTeam(500, 'booted')]);
-    const id = await insertProject(app, ws, 'booted');
-    const core = (app.tool as unknown as { projects: ReturnType<typeof createToolProjects> }).projects;
-    const report = await core.bind(ws, { projectId: id });
-    expect(report.bound).toHaveLength(1);
-    const bound = await settledBindAudits(app, id, 1);
-    expect(bound).toHaveLength(1);
-    expect(bound[0]).toMatchObject({ actor_via: 'system', metadata: { reason: 'tool', slug: 'booted' } });
+  // Under a host whose tool hands `core.projects` out as `projects` (the chassis's own does):
+  // a real tool's domain is its own, and the test skips under its host (`host.projects`).
+  it.skipIf(!host.projects)(
+    'in a booted tool, core.projects.bind and core.projects.release are on record as the tool’s',
+    async () => {
+      const { app, ws } = await world(50, {}, [projectTeam(500, 'booted')]);
+      const id = await insertProject(app, ws, 'booted');
+      const core = (app.tool as unknown as { projects: ReturnType<typeof createToolProjects> }).projects;
+      const report = await core.bind(ws, { projectId: id });
+      expect(report.bound).toHaveLength(1);
+      const bound = await settledBindAudits(app, id, 1);
+      expect(bound).toHaveLength(1);
+      expect(bound[0]).toMatchObject({ actor_via: 'system', metadata: { reason: 'tool', slug: 'booted' } });
 
-    expect(await core.release(ws, { projectId: id, userId: 'u-of-the-tool' })).toMatchObject({
-      slug: 'booted'
-    });
-    const released = await rows(
-      app,
-      `SELECT actor_via, actor_user_id, metadata FROM audit_log
+      expect(await core.release(ws, { projectId: id, userId: 'u-of-the-tool' })).toMatchObject({
+        slug: 'booted'
+      });
+      const released = await rows(
+        app,
+        `SELECT actor_via, actor_user_id, metadata FROM audit_log
         WHERE action = 'project.team_release' AND resource_id = $1`,
-      [id]
-    );
-    expect(released).toHaveLength(1);
-    expect(released[0]).toMatchObject({
-      actor_via: 'system',
-      actor_user_id: null,
-      metadata: { reason: 'tool', byUserId: 'u-of-the-tool', hubTeamId: team(500), role: 'editor' }
-    });
-  });
+        [id]
+      );
+      expect(released).toHaveLength(1);
+      expect(released[0]).toMatchObject({
+        actor_via: 'system',
+        actor_user_id: null,
+        metadata: { reason: 'tool', byUserId: 'u-of-the-tool', hubTeamId: team(500), role: 'editor' }
+      });
+    }
+  );
 });

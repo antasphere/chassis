@@ -38,5 +38,6 @@ export const host: ChassisTestHost<HostBootResult, HostBootOverrides> = {
   webhooks: true,
   siblings: true,
   hub: true,
+  projects: true,
   connections: { seen: connectionDeliveriesSeen, fieldsSeen: connectionFieldsSeen }
 };

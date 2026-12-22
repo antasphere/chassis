@@ -157,6 +157,15 @@ export interface ChassisTestHost<TResult extends BootResultLike, TOverrides> {
    * host, and the tool proves its own calls in its own suite.
    */
   hub?: boolean;
+  /**
+   * The booted tool's domain carries `projects` (`core.projects`, chassis
+   * 2.3.0), as the chassis's minimal test tool's does: the one test that
+   * drives `core.projects.bind` and `.release` through a booted tool reads it
+   * there. A real tool leaves it unset and that test skips under its host; a
+   * tool whose `services` hands `core.projects` out as `projects` may set it
+   * and run the test on its own composition.
+   */
+  projects?: boolean;
 }
 
 /** Postgres `admin_shutdown`: what a backend answers a still-connected client when the server stops. */
