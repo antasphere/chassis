@@ -122,8 +122,9 @@ export interface ToolProjects {
    * undone and the project's slug cleared, so no later run binds it again;
    * the project and its content stay. Returns what was undone, or null when
    * there was nothing to release (no such project here, a project bound to
-   * no team, a tool that binds nothing). WHO may do it is yours to check
-   * before you call: this function asks nobody. It is audited
+   * no team, a tool that binds nothing). The function checks no role: the
+   * code that calls it checks owner or admin itself (the route does, this
+   * does not). It is audited
    * (`project.team_release`) and counted at once, with `userId` as the
    * person whose act it was when you pass one: with your own transaction as
    * `conn`, make this its last statement, as for `bind`.

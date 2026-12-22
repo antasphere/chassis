@@ -208,8 +208,9 @@ the workspace releases it from its team, in the tool, with no SQL.
   command line: without `--yes` it changes nothing and names the team that loses its way in, with
   `--yes` it releases. There is no MCP tool for it.
 - **From your own code.** `core.projects.release(workspaceId, { projectId, conn, userId })`, for a
-  tool whose own record is what proved the project's name, when that record is taken away. It asks
-  nobody: who may is yours to check before the call. It returns what it undid, or null when there was
+  tool whose own record is what proved the project's name, when that record is taken away. The function
+  checks no role: the code that calls it checks owner or admin itself, as the route does for its own
+  callers. It returns what it undid, or null when there was
   nothing to release. Like `bind`, make it the last statement of your own transaction.
 - **On record.** `project.team_release`, counted as `hub_project_bindings_total{change="released"}`.
   Through the route the line is the person's own (they are its actor), with `reason: "release"`; from
@@ -319,3 +320,9 @@ hub.setOrgTeams(ORG, [{ id, slug: 'project-acme', name: 'Acme', kind: 'project',
 your choosing, whatever your tool declares, so a suite can prove each declaration.
 `test/integration/project-team-binding.test.ts` of the installed package is the worked example, and
 it runs against your own tool with the rest of the chassis suite.
+
+One test of that suite drives `core.projects.bind` and `core.projects.release` through a booted tool,
+and reads them from the tool's domain as `projects`. It runs under a test host that says so
+(`projects: true` in its `ChassisTestHost`), and skips under any other (2.3.1; at 2.3.0 it failed
+there). A tool that binds and wants that proof on its own composition hands `core.projects` out as
+`projects` in its `services` and sets the flag; a tool that does not expose it leaves both alone.
