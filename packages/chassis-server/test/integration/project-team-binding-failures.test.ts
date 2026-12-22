@@ -871,12 +871,12 @@ describe('an owner releases one bound project', () => {
     expect(await projectRow(app, id)).toMatchObject({ slug: 'tool', hub_team_id: team(460) });
     expect(await entries(app, id)).toEqual([{ role: 'editor', hub_team_id: team(460) }]);
 
-    const undone = await core.release(ws, { projectId: id, userId: 'u-steward' });
+    const undone = await core.release(ws, { projectId: id, userId: 'u-of-the-tool' });
     expect(undone).toMatchObject({ projectId: id, slug: 'tool', hubTeamId: team(460), role: 'editor' });
     expect(undone!.team).toMatchObject({ slug: 'project-tool' });
     expect(await projectRow(app, id)).toMatchObject({ slug: null, hub_team_id: null });
     expect(await entries(app, id)).toEqual([]);
-    expect(recorded).toEqual([{ reason: 'tool', userId: 'u-steward', released: [undone] }]);
+    expect(recorded).toEqual([{ reason: 'tool', userId: 'u-of-the-tool', released: [undone] }]);
     // Another workspace's id releases nothing of this one.
     await core.bind(ws, { projectId: id });
     await rows(app, `UPDATE projects SET slug = 'tool' WHERE id = $1`, [id]);
