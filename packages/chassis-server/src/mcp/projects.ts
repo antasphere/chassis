@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import {
   PROJECT_METADATA_MAX_LENGTH,
+  projectRefSchema,
   projectRoleSchema,
+  projectSlugSchema,
   projectsArchivedFilterSchema
 } from '@antasphere/chassis-contract';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -102,6 +104,15 @@ export function projectErrorHints(toolPrefix: string): ErrorHints {
       `No such team. On ${t('add_project_member')}: no team of the organization has this id ` +
       `(${t('list_teams')} lists them). On ${t('set_project_team_role')} or ${t('remove_project_team')}: ` +
       `this team is not on the project (${t('list_project_members')} shows who is).`,
+    slug_taken: 'Another project of the organization already has this slug. Choose another one.',
+    slug_restricted:
+      'In an organization managed by the Antasphere account site, only an owner or an admin gives a ' +
+      'project its slug. Create the project without a slug, or ask an owner or an admin.',
+    managed_by_hub:
+      'This belongs to the project’s own team on the Antasphere account site and is not changed ' +
+      'here: the team’s entry on the project and its role are kept by the server, and the project’s ' +
+      'slug follows the team’s name. A person changes it on the Antasphere account site (the answer ' +
+      'carries the address when the server knows it).',
     guest_target:
       'This person is an external guest invited to one item: their account is not this organization’s ' +
       'to put on a project.',
@@ -112,12 +123,27 @@ export function projectErrorHints(toolPrefix: string): ErrorHints {
 }
 
 /**
- * A project is named by an opaque id, never by its name: two projects may
- * share a name, and the API answers 404 to whoever cannot read one.
+ * A project is named by its id or by its slug, never by its name: two
+ * projects may share a name, a slug is unique in its organization, and the
+ * API answers 404 to whoever cannot read the project. The argument keeps the
+ * name `projectId` it had before slugs (chassis 2.3.0) so no caller breaks.
  */
-const projectIdInput = z
-  .uuid()
-  .describe('The project id, from the list or the create answer (never the project name).');
+const projectIdInput = projectRefSchema.describe(
+  'The project: its id, or its slug when it has one (both are in the list and in the create ' +
+    'answer). Never the project name.'
+);
+
+const slugInput = projectSlugSchema.describe(
+  'The slug: a short name unique in the organization, by which the project is called in commands ' +
+    'and addresses (lowercase letters, digits and single hyphens).'
+);
+
+/** What a slug and a team binding are, for the reads that return them. */
+const SLUG_AND_TEAM =
+  '`slug` is the short name the project is called by (null when it has none). `hubTeamId` is set ' +
+  'when the project is bound to its own team on the Antasphere account site: the people seated in ' +
+  'that team there hold a role on the project here with nothing to add, and the slug then follows ' +
+  'the team’s name.';
 
 const teamIdInput = z
   .uuid()
@@ -192,9 +218,10 @@ export function registerProjectTools(
     {
       description:
         `List the projects you belong to in an organization, newest first. ${WHAT_IS_A_PROJECT} ` +
-        `${ROLE_LADDER} Returns { projects: [{ id, name, description, metadata, archivedAt, ` +
-        'createdBy, createdAt, updatedAt, myRole, memberCount }], nextCursor } — `myRole` is YOUR ' +
-        'role on that project, so it tells you in advance what you may do. When nextCursor is ' +
+        `${ROLE_LADDER} Returns { projects: [{ id, slug, hubTeamId, name, description, metadata, ` +
+        'archivedAt, createdBy, createdAt, updatedAt, myRole, memberCount }], nextCursor } — `myRole` ' +
+        `is YOUR role on that project, so it tells you in advance what you may do. ${SLUG_AND_TEAM} ` +
+        'When nextCursor is ' +
         `non-null, call again with cursor set to it. By default only the live projects are listed; ` +
         `${ARCHIVED_RULE}`,
       inputSchema: {
@@ -229,9 +256,10 @@ export function registerProjectTools(
     `${prefix}get_project`,
     {
       description:
-        `Read one project, with your own role on it. ${WHAT_IS_A_PROJECT} ${ROLE_LADDER} Returns ` +
-        '{ id, name, description, metadata, archivedAt, createdBy, createdAt, updatedAt, myRole, ' +
-        'memberCount }. A project you are not a member of answers "not found" whether or not it ' +
+        `Read one project by its id or its slug, with your own role on it. ${WHAT_IS_A_PROJECT} ` +
+        `${ROLE_LADDER} Returns { id, slug, hubTeamId, name, description, metadata, archivedAt, ` +
+        `createdBy, createdAt, updatedAt, myRole, memberCount }. ${SLUG_AND_TEAM} ` +
+        'A project you are not a member of answers "not found" whether or not it ' +
         'exists — being refused is not proof that it is there.',
       inputSchema: { workspace: workspaceInput, projectId: projectIdInput },
       annotations: { readOnlyHint: true }
@@ -247,8 +275,10 @@ export function registerProjectTools(
         `List a project's members and what each of them may do. ${ROLE_LADDER} A member is a ` +
         'person or a team, told apart by `kind`: a person entry is { kind: "person", userId, email, ' +
         'name, role, addedBy, createdAt }, a team entry { kind: "team", teamId, slug, name, ' +
-        'membersCount, hubTeamId, role, addedBy, createdAt }, and every member of a team holds the ' +
-        'team’s role; a person’s effective role is the highest of their own entry and their teams’. ' +
+        'membersCount, hubTeamId, role, managed, addedBy, createdAt }, and every member of a team ' +
+        'holds the team’s role; a person’s effective role is the highest of their own entry and their ' +
+        'teams’. A team entry with `managed: true` is the project’s own team on the Antasphere account ' +
+        'site: the server keeps it and its role, and it is neither changed nor removed here. ' +
         'Returns { members, nextCursor }; pass a person’s `userId` to the tools that change or remove ' +
         `a member, a team’s \`teamId\` to ${prefix}set_project_team_role and ${prefix}remove_project_team.`,
       inputSchema: {
@@ -273,22 +303,25 @@ export function registerProjectTools(
       description:
         `Create a project in an organization — confirm with the user first (name included). ` +
         `${WHAT_IS_A_PROJECT} You become its first manager, so you may then add members and set ` +
-        `their roles. ${ROLE_LADDER} Returns the new project, whose id is what every other ` +
+        `their roles. ${ROLE_LADDER} A \`slug\` is optional: give one when the project should be ` +
+        'called by a short name. Returns the new project, whose id (or slug) is what every other ' +
         'project tool takes.',
       inputSchema: {
         workspace: workspaceInput,
         name: nameInput,
+        slug: slugInput.optional(),
         description: descriptionInput.optional(),
         metadata: metadataInput.optional()
       }
     },
-    async ({ workspace, name, description, metadata }) =>
+    async ({ workspace, name, slug, description, metadata }) =>
       run(scopes.write, workspace, (c) =>
         callApi(
           c,
           '/api/v1/projects',
           jsonBody({
             name,
+            ...(slug !== undefined ? { slug } : {}),
             ...(description !== undefined ? { description } : {}),
             ...(metadata !== undefined ? { metadata } : {})
           })
@@ -300,14 +333,16 @@ export function registerProjectTools(
     `${prefix}update_project`,
     {
       description:
-        'Change a project’s name, description or metadata — confirm with the user first. Needs the ' +
-        'manager role on the project (an organization owner or admin has it everywhere). Send only ' +
-        'the fields you are changing; `metadata` REPLACES the whole object, and a description set to ' +
-        `null clears it. ${ARCHIVED_RULE} Returns the project as it now is.`,
+        'Change a project’s name, slug, description or metadata — confirm with the user first. Needs ' +
+        'the manager role on the project (an organization owner or admin has it everywhere). Send only ' +
+        'the fields you are changing; `metadata` REPLACES the whole object, and a description or a ' +
+        'slug set to null clears it. The slug of a project bound to its own team on the Antasphere ' +
+        `account site is not changed here. ${ARCHIVED_RULE} Returns the project as it now is.`,
       inputSchema: {
         workspace: workspaceInput,
         projectId: projectIdInput,
         name: nameInput.optional(),
+        slug: slugInput.nullable().optional().describe('The new slug; null removes it.'),
         description: descriptionInput
           .nullable()
           .optional()
@@ -315,10 +350,10 @@ export function registerProjectTools(
         metadata: metadataInput.optional()
       }
     },
-    async ({ workspace, projectId, name, description, metadata }) => {
-      if (name === undefined && description === undefined && metadata === undefined) {
+    async ({ workspace, projectId, name, slug, description, metadata }) => {
+      if (name === undefined && slug === undefined && description === undefined && metadata === undefined) {
         return deny(
-          'Nothing to change: pass at least one of name, description or metadata. ' +
+          'Nothing to change: pass at least one of name, slug, description or metadata. ' +
             'Read the project first if you need its current values.'
         );
       }
@@ -326,6 +361,7 @@ export function registerProjectTools(
         callApi(c, `/api/v1/projects/${projectId}`, {
           ...jsonBody({
             ...(name !== undefined ? { name } : {}),
+            ...(slug !== undefined ? { slug } : {}),
             ...(description !== undefined ? { description } : {}),
             ...(metadata !== undefined ? { metadata } : {})
           }),

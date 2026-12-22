@@ -319,6 +319,9 @@ export function registerExportRoutes(api: OpenAPIHono, deps: ExportRouteDeps): v
       const projectRows = await db
         .select({
           id: projects.id,
+          // The slug it is called by, and the hub id of the team it is bound to (2.3.0).
+          slug: projects.slug,
+          hubTeamId: projects.hubTeamId,
           name: projects.name,
           description: projects.description,
           metadata: projects.metadata,
@@ -358,6 +361,8 @@ export function registerExportRoutes(api: OpenAPIHono, deps: ExportRouteDeps): v
           hubTeamId: workspaceTeams.hubTeamId,
           slug: workspaceTeams.slug,
           name: workspaceTeams.name,
+          kind: workspaceTeams.kind,
+          projectKey: workspaceTeams.projectKey,
           createdBy: workspaceTeams.createdBy,
           createdAt: workspaceTeams.createdAt,
           updatedAt: workspaceTeams.updatedAt

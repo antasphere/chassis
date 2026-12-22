@@ -64,9 +64,11 @@ export function registerTeamTools(
     {
       description:
         `List the teams of an organization, newest first. ${WHAT_IS_A_TEAM} ${WHERE_TEAMS_LIVE} ` +
-        'Returns { teams: [{ id, slug, name, membersCount, isMember, hubTeamId, createdAt, ' +
-        'updatedAt }], nextCursor } — `isMember` says whether YOU are in the team, and `hubTeamId` ' +
-        'is set when the team comes from the Antasphere account site. Pass a team `id` as `teamId` ' +
+        'Returns { teams: [{ id, slug, name, kind, projectKey, membersCount, isMember, hubTeamId, ' +
+        'createdAt, updatedAt }], nextCursor } — `isMember` says whether YOU are in the team, and ' +
+        '`hubTeamId` is set when the team comes from the Antasphere account site. `kind` is ' +
+        '"project" for the team of one project, whose slug is `projectKey`: the project of that slug ' +
+        'here is bound to it by the server, with nothing to add. Pass a team `id` as `teamId` ' +
         `to ${prefix}list_team_members or ${prefix}add_project_member. When nextCursor is non-null, ` +
         'call again with cursor set to it.',
       inputSchema: { workspace: workspaceInput, limit: limitInput, cursor: cursorInput },
