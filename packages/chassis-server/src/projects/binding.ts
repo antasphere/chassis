@@ -385,8 +385,9 @@ export async function bindWorkspaceProjects(
         const key = row.bound_key!;
         conflictIds.add(row.project_id);
         report.conflicts.push({ projectId: row.project_id, slug: row.slug, key });
-        // Said once per process for one project and one key: the conflict
-        // lasts until a person gives the name up, and every pass meets it.
+        // Said once for one project and one key, then once a day while it
+        // lasts: the conflict lasts until a person gives the name up, and
+        // every pass meets it.
         if (firstTimeSaid(`${row.project_id}:${key}`)) {
           opts.logger?.warn(
             { workspaceId, projectId: row.project_id, slug: row.slug, key },
@@ -403,13 +404,18 @@ export async function bindWorkspaceProjects(
         try {
           await (conn as Db).transaction(async (tx) => {
             // Every moving row is taken first, in id order: the order every
-            // step of every run takes project rows in.
+            // step of every run takes project rows in. `NO KEY UPDATE`, the
+            // lock the slug's own UPDATE takes and no stronger: `FOR UPDATE`
+            // would also wait on, and deadlock with, a tool's transaction
+            // that inserts rows pointing at two of these projects (a foreign
+            // key takes `KEY SHARE` on the project), and Postgres would end
+            // the tool's transaction, a person's request.
             await tx
               .select({ id: projects.id })
               .from(projects)
               .where(inArray(projects.id, [...movable.keys()]))
               .orderBy(projects.id)
-              .for('update');
+              .for('no key update');
             for (const row of movable.values()) {
               await tx.execute(
                 sql`UPDATE projects SET slug = NULL WHERE id = ${row.project_id} AND hub_team_id = ${row.bound_hub_team_id}`
@@ -422,6 +428,8 @@ export async function bindWorkspaceProjects(
           });
           for (const row of movable.values()) {
             report.renamed.push({ projectId: row.project_id, from: row.slug, to: row.bound_key! });
+            // The name was free: a conflict on it that comes back is a new one, and said.
+            saidAt.delete(`${row.project_id}:${row.bound_key!}`);
           }
           changed = true;
         } catch (cause) {
@@ -652,12 +660,20 @@ async function settled<T>(
   }
 }
 
-/** What was already said in this process (a conflict, a guard that throws), so one that lasts is logged once and not at every pass. */
-const saidConflicts = new Set<string>();
+/**
+ * When each lasting thing (a conflict, a guard that throws) was last said in
+ * this process, so one that lasts is logged once and then once a day, not at
+ * every pass. One that ended is forgotten (`saidAt.delete`), so the same
+ * failure coming back later is said at once.
+ */
+const SAY_AGAIN_MS = 24 * 60 * 60 * 1000;
+const saidAt = new Map<string, number>();
 function firstTimeSaid(key: string): boolean {
-  if (saidConflicts.has(key)) return false;
-  if (saidConflicts.size >= 2_000) saidConflicts.clear();
-  saidConflicts.add(key);
+  const now = Date.now();
+  const last = saidAt.get(key);
+  if (last !== undefined && now - last < SAY_AGAIN_MS) return false;
+  if (saidAt.size >= 2_000) saidAt.clear();
+  saidAt.set(key, now);
   return true;
 }
 
@@ -676,15 +692,20 @@ async function askGuard(
 ): Promise<true | false | { error: string }> {
   if (!binding.guard) return true;
   const guard = binding.guard;
+  const saidKey = `guard:${candidate.projectId}`;
   try {
-    return (await (conn as Db).transaction(async (tx) => guard(candidate, tx))) === true;
+    const answer = (await (conn as Db).transaction(async (tx) => guard(candidate, tx))) === true;
+    // The guard answers: a failure that comes back later is a new one, and said.
+    saidAt.delete(saidKey);
+    return answer;
   } catch (err) {
-    // Said once per process for one project: a guard that fails keeps failing
-    // at every pass of every person, and the report carries it each time.
-    if (firstTimeSaid(`guard:${candidate.projectId}`)) {
+    // Said once for one project, then once a day while it lasts: a guard that
+    // fails keeps failing at every pass of every person, and the report
+    // carries it each time.
+    if (firstTimeSaid(saidKey)) {
       logger?.error(
         { err, workspaceId: candidate.workspaceId, projectId: candidate.projectId, slug: candidate.slug },
-        'project binding: the tool’s guard threw, so this project is not bound; it is asked again at every run, and this is said once'
+        'project binding: the tool’s guard threw, so this project is not bound; it is asked again at every run, and this is said once a day while it lasts'
       );
     }
     return { error: err instanceof Error ? err.message : String(err) };

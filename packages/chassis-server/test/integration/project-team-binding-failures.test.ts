@@ -19,7 +19,7 @@
  *
  * `project-team-binding.test.ts` holds the rule itself.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import AdmZip from 'adm-zip';
 import { sql } from 'drizzle-orm';
@@ -909,7 +909,7 @@ describe('an owner releases one bound project', () => {
     expect(await core.release(ws, { projectId: id })).toBeNull();
     await core.bind(ws, { projectId: id });
     recorded.length = 0;
-    // Inside a transaction the tool rolls back, the release is undone with it.
+    // Inside a transaction the tool rolls back, the release is undone with it: the function's own...
     await expect(
       app.db.db.transaction(async (tx) => {
         expect(await releaseProjectBinding(tx, ws, id)).toMatchObject({ hubTeamId: team(460) });
@@ -918,6 +918,18 @@ describe('an owner releases one bound project', () => {
     ).rejects.toThrow('the tool’s own write failed');
     expect(await projectRow(app, id)).toMatchObject({ slug: 'tool', hub_team_id: team(460) });
     expect(await entries(app, id)).toEqual([{ role: 'editor', hub_team_id: team(460) }]);
+    // ...and the one a tool calls, handed the transaction as `conn`.
+    await expect(
+      app.db.db.transaction(async (tx) => {
+        expect(await core.release(ws, { projectId: id, conn: tx })).toMatchObject({ hubTeamId: team(460) });
+        // Nothing of it is seen from outside before the tool commits.
+        expect(await projectRow(app, id)).toMatchObject({ slug: 'tool', hub_team_id: team(460) });
+        throw new Error('the tool’s own write failed');
+      })
+    ).rejects.toThrow('the tool’s own write failed');
+    expect(await projectRow(app, id)).toMatchObject({ slug: 'tool', hub_team_id: team(460) });
+    expect(await entries(app, id)).toEqual([{ role: 'editor', hub_team_id: team(460) }]);
+    recorded.length = 0;
 
     const undone = await core.release(ws, { projectId: id, userId: 'u-of-the-tool' });
     expect(undone).toMatchObject({ projectId: id, slug: 'tool', hubTeamId: team(460), role: 'editor' });
@@ -1137,6 +1149,182 @@ describe('what the second round of the verifier found no test for', () => {
     }
     expect(said).toHaveLength(1);
     expect(await projectRow(app, id)).toMatchObject({ hub_team_id: null });
+
+    // A guard that lasts is said again a day later, not never again.
+    const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 25 * 60 * 60 * 1000);
+    try {
+      await bindWorkspaceProjects(app.db.db, ws, binding, { logger: logger as never });
+      await bindWorkspaceProjects(app.db.db, ws, binding, { logger: logger as never });
+    } finally {
+      later.mockRestore();
+    }
+    expect(said).toHaveLength(2);
+    // A guard that was repaired (it answers, here no) and throws again is a new failure: said at once.
+    const answers = { ...binding, guard: () => false };
+    expect(
+      (await bindWorkspaceProjects(app.db.db, ws, answers, { logger: logger as never })).refused
+    ).toEqual([{ projectId: id, slug: 'loud', hubTeamId: team(530) }]);
+    expect(said).toHaveLength(2);
+    await bindWorkspaceProjects(app.db.db, ws, binding, { logger: logger as never });
+    await bindWorkspaceProjects(app.db.db, ws, binding, { logger: logger as never });
+    expect(said).toHaveLength(3);
+  });
+
+  // The verifier's own way to make one step lose (confirm, mutations 92, 94, 95, 97): the first
+  // `n` writes of that step are refused as Postgres refuses the loser of a deadlock.
+  async function lose(app: TestApp, step: 'unbind' | 'follow' | 'bind' | 'entry', n: number) {
+    const when = {
+      unbind: 'OLD.hub_team_id IS NOT NULL AND NEW.hub_team_id IS NULL',
+      follow:
+        'OLD.hub_team_id IS NOT NULL AND NEW.hub_team_id = OLD.hub_team_id AND NEW.slug IS NULL AND OLD.slug IS NOT NULL',
+      bind: 'OLD.hub_team_id IS NULL AND NEW.hub_team_id IS NOT NULL'
+    };
+    await unlose(app);
+    await rows(
+      app,
+      `DROP SEQUENCE IF EXISTS lost_n; CREATE SEQUENCE lost_n;
+       CREATE OR REPLACE FUNCTION lose() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+         IF nextval('lost_n') <= ${n} THEN RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01'; END IF;
+         RETURN NEW;
+       END $$;`
+    );
+    await rows(
+      app,
+      step === 'entry'
+        ? `CREATE TRIGGER lose BEFORE INSERT ON project_teams FOR EACH ROW EXECUTE FUNCTION lose()`
+        : `CREATE TRIGGER lose BEFORE UPDATE ON projects FOR EACH ROW WHEN (${when[step]}) EXECUTE FUNCTION lose()`
+    );
+  }
+  const unlose = (app: TestApp) =>
+    rows(app, `DROP TRIGGER IF EXISTS lose ON projects; DROP TRIGGER IF EXISTS lose ON project_teams;`);
+
+  it.each([
+    ['unbind', 1, { unbound: 1 }],
+    ['follow', 2, { renamed: 2 }],
+    ['bind', 3, { bound: 2, entries: 2 }],
+    ['entry', 4, { entries: 2 }]
+  ] as const)(
+    'a deadlock lost at the %s is never thrown: lost once, the run reads again and reports the change once; lost for good, the step is left to the next run',
+    async (step, n, done) => {
+      const X = projectTeam(540 + n * 2, 'x');
+      const Y = projectTeam(541 + n * 2, 'y');
+      const { app, ws } = await world(53 + n, {}, [X, Y]);
+      const binding = { role: 'editor' as const, createOnDemand: false };
+      const counts = (r: Awaited<ReturnType<typeof bindWorkspaceProjects>>) => ({
+        bound: r.bound.length,
+        unbound: r.unbound.length,
+        renamed: r.renamed.length,
+        conflicts: r.conflicts.length,
+        entries: r.entries
+      });
+      const nothing = { bound: 0, unbound: 0, renamed: 0, conflicts: 0, entries: 0 };
+      for (const times of [1, 99]) {
+        // The same start each time: two projects, bound unless the step under test is the bind.
+        await unlose(app);
+        await rows(app, `DELETE FROM projects`);
+        await rows(
+          app,
+          `UPDATE workspace_teams SET kind = 'project',
+                  project_key = CASE hub_team_id WHEN $1 THEN 'x' ELSE 'y' END`,
+          [X.id]
+        );
+        await insertProject(app, ws, 'x');
+        await insertProject(app, ws, 'y');
+        if (step !== 'bind') await bindWorkspaceProjects(app.db.db, ws, binding);
+        // What the step under test has to do.
+        if (step === 'unbind')
+          await rows(
+            app,
+            `UPDATE workspace_teams SET kind = 'team', project_key = NULL WHERE hub_team_id = $1`,
+            [X.id]
+          );
+        if (step === 'follow')
+          await rows(
+            app,
+            `UPDATE workspace_teams SET project_key = CASE project_key WHEN 'x' THEN 'y' ELSE 'x' END`
+          );
+        if (step === 'entry') await rows(app, `DELETE FROM project_teams`);
+
+        await lose(app, step, times);
+        const warned: Array<{ step?: string; readsAgain?: boolean }> = [];
+        const logger = {
+          warn: (o: { step?: string; readsAgain?: boolean }) =>
+            warned.push({ step: o.step, readsAgain: o.readsAgain }),
+          error() {},
+          info() {},
+          debug() {}
+        };
+        const report = counts(
+          await bindWorkspaceProjects(app.db.db, ws, binding, { logger: logger as never })
+        );
+        await unlose(app);
+        const next = counts(await bindWorkspaceProjects(app.db.db, ws, binding));
+        if (times === 1) {
+          // Lost once: said once, done in the same run, reported once, and nothing is left.
+          expect(warned, step).toEqual([{ step, readsAgain: true }]);
+          expect(report, step).toEqual({ ...nothing, ...done });
+          expect(next, step).toEqual(nothing);
+        } else {
+          // Lost for good: said at each loss (the bind is one step per project, so twice a round),
+          // nothing of the step written or reported, and the next run does it.
+          expect(
+            warned.every((w) => w.step === step),
+            step
+          ).toBe(true);
+          expect(
+            warned.map((w) => w.readsAgain),
+            step
+          ).toEqual(step === 'bind' ? [true, true, false, false] : [true, false]);
+          expect(report, step).toEqual(nothing);
+          expect(next, step).toEqual({ ...nothing, ...done });
+        }
+      }
+    },
+    120_000
+  );
+
+  it('a tool’s own transaction that writes into two projects is not ended by a run that renames both', async () => {
+    const { app, ws, olga } = await world(58, {}, [projectTeam(580, 'one'), projectTeam(581, 'two')]);
+    const [lo, hi] = [await insertProject(app, ws, 'one'), await insertProject(app, ws, 'two')].sort() as [
+      string,
+      string
+    ];
+    const binding = { role: 'editor' as const, createOnDemand: false };
+    await bindWorkspaceProjects(app.db.db, ws, binding);
+    const [member] = await rows(
+      app,
+      `SELECT m.id FROM workspace_members m JOIN "user" u ON u.id = m.user_id WHERE u.email = $1`,
+      [olga.fixture.email]
+    );
+    await rows(app, `UPDATE workspace_teams SET project_key = project_key || '-b'`);
+    const tool = await app.db.pool.connect();
+    await tool.query('BEGIN');
+    // The tool's transaction looks for a deadlock sooner than the run, so it is the one Postgres would end.
+    await tool.query(`SET LOCAL deadlock_timeout = '300ms'`);
+    // A row that points at a project takes the light lock a foreign key takes on it, and no more.
+    await tool.query(`INSERT INTO project_members (project_id, member_id, role) VALUES ($1, $2, 'viewer')`, [
+      hi,
+      member.id
+    ]);
+    const run = bindWorkspaceProjects(app.db.db, ws, binding);
+    await new Promise((r) => setTimeout(r, 400));
+    const second = await tool
+      .query(`INSERT INTO project_members (project_id, member_id, role) VALUES ($1, $2, 'viewer')`, [
+        lo,
+        member.id
+      ])
+      .then(
+        () => 'written',
+        (e: { code?: string }) => `refused ${e.code}`
+      );
+    await tool.query(second === 'written' ? 'COMMIT' : 'ROLLBACK');
+    tool.release();
+    const report = await run;
+    expect(second).toBe('written');
+    expect(report.renamed).toHaveLength(2);
+    expect((await projectRow(app, lo)).slug).toMatch(/-b$/);
+    expect((await projectRow(app, hi)).slug).toMatch(/-b$/);
   });
 
   it('in a booted tool, core.projects.bind and core.projects.release are on record as the tool’s', async () => {

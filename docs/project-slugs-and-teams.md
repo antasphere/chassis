@@ -79,16 +79,18 @@ writes a slug. In a workspace the hub manages, and nowhere else:
   another slug, or with `null`, answers 403 `managed_by_hub`.
 - **A name that is taken.** When the team's new key is the slug of another project of the workspace,
   the binding stands and the project is not written at all: its slug stays where it was, the conflict
-  is logged once, and every pass looks again until the name is free. A project waiting for a name
+  is logged once and then once a day while it lasts, and every pass looks again until the name is free. A project waiting for a name
   takes nobody else's: in a chain of renames whose last name is held, every project keeps its own.
 - **Unbind.** When the team is gone from the hub, or is no longer a project team, the project is
   unbound and the managed entry dropped. The project, its content, its slug and every person's own
   entry stay. A new project team of the same key binds it again.
 - **Writers that meet.** Every step takes project rows in the order of their ids, so two passes at
-  the same moment wait for each other and neither is ended. A step that still loses a deadlock to a
-  writer of your own (one that takes project rows in another order) is not an error: the pass says
-  so in a warning, reads again once, and its report carries what it then wrote. Lost a second time,
-  the step is left to the next pass.
+  the same moment wait for each other and neither is ended. A rename takes the lock a slug's own
+  update takes and no stronger, so a transaction of your own that inserts rows pointing at projects
+  (a member, a link of your tool's) is not made to wait for it. A step that still loses a deadlock
+  to a writer of your own (one that locks project rows in another order) is not an error: the pass
+  says so in a warning, reads again once, and its report carries what it then wrote. Lost a second
+  time, the step is left to the next pass.
 
 Access itself did not change in kind: a person's role on a project is still the highest of their own
 entry and their teams' entries, a guest holds nothing through a team, and an owner or an admin acts
@@ -138,7 +140,8 @@ runs on (a savepoint when a slug write triggered it), and it is asked once per r
 candidate.
 
 **Write a guard to answer, not to throw.** A guard that throws refuses that one project for that
-run: the error is logged (`project binding: the tool's guard threw`) and reported with the project,
+run: the error is logged (`project binding: the tool's guard threw`, once for a project and then
+once a day while it lasts) and reported with the project at every run,
 the other projects of the pass are bound, and the request that wrote the slug is answered as if the
 guard had said no (the slug is written, the project stays unbound, the next pass asks again). So a
 guard whose own read keeps failing keeps a project unbound: catch your read errors and decide what
