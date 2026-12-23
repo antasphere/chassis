@@ -92,6 +92,27 @@ describe('the login wall and the library wall behind it', () => {
     });
     expect(await isChassisWall(eleventh)).toBe(true);
   });
+
+  it('one account tried from many addresses meets the wall, whether the tries are JSON or forms', async () => {
+    const form = (i: number, email: string) =>
+      app.app.request('/api/v1/auth/sign-in/email', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          'x-forwarded-for': `198.51.100.${100 + i}`,
+          origin: 'http://localhost:3000'
+        },
+        body: new URLSearchParams({ email, password: 'wrong-password-1' })
+      });
+    for (let i = 0; i < 10; i++) expect((await form(i, 'tried@wall.test')).status).toBe(401);
+    expect(await isChassisWall(await form(10, 'tried@wall.test'))).toBe(true);
+    const asJson = await post('/sign-in/email', '198.51.100.120', {
+      email: 'tried@wall.test',
+      password: 'x'
+    });
+    expect(await isChassisWall(asJson)).toBe(true);
+    expect((await form(11, 'someone-else@wall.test')).status).toBe(401);
+  });
 });
 
 describe('the social start (self-hosted)', () => {

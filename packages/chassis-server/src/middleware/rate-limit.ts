@@ -355,6 +355,8 @@ export function rateLimit(
   };
 }
 
+const FORM_CONTENT_TYPE = /^application\/x-www-form-urlencoded\b/i;
+
 /**
  * Per-email key for OTP sends and password login (per IP AND per email): the
  * email key keeps per-account protection intact when NAT or a rotating
@@ -363,12 +365,14 @@ export function rateLimit(
 export async function emailKeyOf(c: Context): Promise<string[]> {
   try {
     // Read once and put back, never clone() (body-once.ts, PRDCT-4441).
-    const body = JSON.parse((await readRequestBodyOnce(c)) ?? '') as { email?: string };
-    if (body?.email && typeof body.email === 'string') {
-      return [`email:${body.email.toLowerCase().trim()}`];
-    }
+    const text = (await readRequestBodyOnce(c)) ?? '';
+    // The sign-in library takes a form on `/sign-in/email` too, and keeps a repeated field's last value.
+    const email: unknown = FORM_CONTENT_TYPE.test(c.req.header('content-type') ?? '')
+      ? new URLSearchParams(text).getAll('email').at(-1)
+      : (JSON.parse(text) as { email?: unknown } | null)?.email;
+    if (email && typeof email === 'string') return [`email:${email.toLowerCase().trim()}`];
   } catch {
-    // non-JSON body — the IP key alone applies
+    // Neither JSON nor a form: the IP key alone applies
   }
   return [];
 }
