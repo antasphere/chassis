@@ -338,6 +338,40 @@ describe('the doors of the sign-in', () => {
     }
   });
 
+  it('a value our rules cannot read is one the library refuses: no door opens on the difference', async () => {
+    const accounts = await readJson(await app.app.request(`${AUTH}/list-accounts`, { headers: { cookie } }));
+    const row = accounts.find((a: { providerId: string }) => a.providerId === 'antasphere');
+    for (const [path, body] of [
+      ...[1, 'x', null, []].flatMap((b) => [
+        ['/sign-in/social', b] as const,
+        ['/link-social', b] as const,
+        ['/unlink-account', b] as const
+      ]),
+      ['/sign-in/social', { provider: ['antasphere'] }],
+      ['/link-social', { provider: ['antasphere'] }],
+      ['/unlink-account', { accountId: [row.id] }]
+    ] as const) {
+      const res = await post(app, path, body, { cookie });
+      expect(res.status, `${path} ${JSON.stringify(body)}`).toBe(400);
+    }
+    expect((await app.db.pool.query(`SELECT 1 FROM account WHERE id = $1`, [row.id])).rows).toHaveLength(1);
+    // The break-glass door: an address in a list is not an address.
+    for (const body of [1, 'x', null, [], { email: [person.email], password: 'x' }]) {
+      expect((await post(app, '/sign-in/email', body)).status, JSON.stringify(body)).toBe(403);
+    }
+    // A repeated parameter of the hub's answer reaches both as a list: an error, no session.
+    for (const query of [
+      'error=a&error=b&state=x',
+      'code=a&code=b&state=x',
+      `code=a&state=x&iss=${encodeURIComponent(hub.issuer)}&iss=https://elsewhere.example`
+    ]) {
+      const res = await app.app.request(`${AUTH}/callback/antasphere?${query}`);
+      if (res.status === 302) expect(res.headers.get('location'), query).toContain('error=');
+      else expect(res.status, query).toBe(400);
+      expect(res.headers.get('set-cookie') ?? '', query).not.toContain('session_token=');
+    }
+  });
+
   it('a hub answer without the person’s email is refused, and creates nobody', async () => {
     const nobody = personOf(4);
     const { callback } = await signIn(app, hub, { ...nobody, overrides: { idTokenOmitsPerson: true } });

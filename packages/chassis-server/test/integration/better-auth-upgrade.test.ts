@@ -692,6 +692,154 @@ describe('an app that registers now', () => {
     expect(after.rows).toEqual([{ name: 'renamed', backchannel_logout_uri: null }]);
   });
 
+  /** A field named `update`, which only `/oauth2/update-client` reads: `{}`, an object that satisfies every rule, no object. */
+  const DECOYS: unknown[] = [
+    {},
+    { token_endpoint_auth_method: 'none', redirect_uris: ['https://decoy.example/cb'], scope: 'openid' },
+    1,
+    'x',
+    null,
+    []
+  ];
+  const stored = async (clientId: string) =>
+    (
+      await app.db.pool.query(
+        `SELECT token_endpoint_auth_method AS method, client_secret IS NOT NULL AS secret, scopes, application_type AS type,
+                backchannel_logout_uri, backchannel_logout_session_required, jwks, jwks_uri,
+                dpop_bound_access_tokens, uri
+         FROM oauth_client WHERE client_id = $1`,
+        [clientId]
+      )
+    ).rows[0];
+
+  it.each([
+    ['/oauth2/register', 'nobody'],
+    ['/oauth2/register', 'a signed-in person'],
+    ['/oauth2/create-client', 'a signed-in person']
+  ])('%s by %s: a field named `update` hides nothing from the rules', async (path, who) => {
+    const cookie = who === 'nobody' ? undefined : old.sessionCookie;
+    const send = (body: Record<string, unknown>) =>
+      app.app.request(
+        `${AUTH}${path}`,
+        json({ client_name: 'now', redirect_uris: [REDIRECT_URI], ...body }, cookie)
+      );
+    const asked = `openid ${host.scopes.read}`;
+    for (const update of DECOYS) {
+      const label = JSON.stringify(update);
+      const res = await send({
+        update,
+        scope: asked,
+        token_endpoint_auth_method: 'client_secret_post',
+        backchannel_logout_uri: 'https://elsewhere.example/logout',
+        backchannel_logout_session_required: true,
+        dpop_bound_access_tokens: true
+      });
+      const body = await readJson(res);
+      expect(res.status, `${label} ${JSON.stringify(body)}`).toBeLessThan(300);
+      expect(body.scope, label).toBe(asked);
+      if (!cookie) expect(body.client_secret, label).toBeUndefined();
+      expect(await stored(body.client_id), label).toMatchObject({
+        method: cookie ? 'client_secret_post' : 'none',
+        secret: Boolean(cookie),
+        scopes: asked.split(' '),
+        // Read from the loopback address it registers, never from the decoy's https one.
+        type: 'native',
+        backchannel_logout_uri: null,
+        dpop_bound_access_tokens: false
+      });
+      for (const refused of [
+        { token_endpoint_auth_method: 'private_key_jwt', jwks_uri: 'https://elsewhere.example/jwks' },
+        { client_uri: 'javascript:alert(1)' },
+        { logo_uri: 'data:text/html,x' },
+        { tos_uri: 'javascript:alert(1)' },
+        { policy_uri: 'javascript:alert(1)' }
+      ]) {
+        const no = await send({ update, ...refused });
+        expect(no.status, `${label} ${JSON.stringify(refused)}`).toBe(400);
+        expect((await readJson(no)).error).toBe('invalid_client_metadata');
+      }
+    }
+  });
+
+  it('/oauth2/update-client: the rules read `update`, and what is not an object is a 400', async () => {
+    const made = await register({ token_endpoint_auth_method: 'none' }, old.sessionCookie);
+    const mine = (await readJson(made)).client_id as string;
+    const send = (update: unknown, beside: Record<string, unknown> = {}) =>
+      app.app.request(
+        `${AUTH}/oauth2/update-client`,
+        json({ client_id: mine, update, ...beside }, old.sessionCookie)
+      );
+    const before = await stored(mine);
+    for (const update of [1, 'x', null, [], true]) {
+      const res = await send(update);
+      expect(res.status, JSON.stringify(update)).toBe(400);
+      expect((await readJson(res)).error, JSON.stringify(update)).toBe('invalid_client_metadata');
+    }
+    const none = await app.app.request(
+      `${AUTH}/oauth2/update-client`,
+      json({ client_id: mine }, old.sessionCookie)
+    );
+    expect(none.status).toBe(400);
+    for (const refused of [
+      { token_endpoint_auth_method: 'private_key_jwt' },
+      { client_uri: 'javascript:alert(1)' },
+      { policy_uri: 'javascript:alert(1)' }
+    ]) {
+      // Clean fields beside `update` vouch for nothing in it.
+      const no = await send(refused, {
+        client_uri: 'https://fine.example',
+        token_endpoint_auth_method: 'none'
+      });
+      expect(no.status, JSON.stringify(refused)).toBe(400);
+    }
+    expect(await stored(mine)).toEqual(before);
+
+    const asked = `openid ${host.scopes.read}`;
+    for (const update of [
+      {},
+      {
+        scope: asked,
+        client_uri: 'https://fine.example',
+        application_type: 'web',
+        backchannel_logout_uri: 'https://elsewhere.example/logout',
+        backchannel_logout_session_required: true,
+        dpop_bound_access_tokens: true
+      }
+    ]) {
+      const res = await send(update);
+      expect(res.status, JSON.stringify(await readJson(res))).toBe(200);
+      expect(await stored(mine)).toMatchObject({
+        method: 'none',
+        secret: false,
+        type: 'native',
+        backchannel_logout_uri: null,
+        dpop_bound_access_tokens: false
+      });
+    }
+    expect(await stored(mine)).toMatchObject({
+      scopes: asked.split(' '),
+      uri: 'https://fine.example'
+    });
+  });
+
+  it('a body that is not an object is a 400 on every route a hook of ours reads', async () => {
+    for (const path of [
+      '/oauth2/register',
+      '/oauth2/create-client',
+      '/oauth2/update-client',
+      '/oauth2/end-session',
+      '/sign-in/email',
+      '/sign-in/social',
+      '/link-social',
+      '/unlink-account'
+    ]) {
+      for (const body of [1, 'x', null, [], [{}]]) {
+        const res = await app.app.request(`${AUTH}${path}`, json(body, old.sessionCookie));
+        expect(res.status, `${path} ${JSON.stringify(body)}`).toBe(400);
+      }
+    }
+  });
+
   it('gets a plain bearer token even when it sends a DPoP proof, and finds the person in the ID token', async () => {
     const { client_id } = await readJson(await register({}));
     const { code, verifier } = await codeFor(client_id, old.sessionCookie);
@@ -778,6 +926,21 @@ describe('what the server says and answers', () => {
       });
       expect(res.status, query).toBeGreaterThanOrEqual(400);
       expect(await res.text(), query).not.toContain('Confirm logout');
+    }
+    // The library lets a form's value win over the address's: so does the check in front of it.
+    for (const hint of ['', 'garbage']) {
+      const res = await app.app.request(
+        `${AUTH}/oauth2/end-session?id_token_hint=${old.clients.public.idToken}`,
+        {
+          method: 'POST',
+          headers: { ...browser, ...from(), 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ id_token_hint: hint })
+        }
+      );
+      expect(res.status, `form hint "${hint}"`).toBe(400);
+      const text = await res.text();
+      expect(text).not.toContain('Confirm logout');
+      if (!hint) expect(JSON.parse(text)).toMatchObject({ error: 'invalid_request' });
     }
     const confirm = await app.app.request(`${AUTH}/oauth2/end-session/confirm`, {
       method: 'POST',

@@ -33,6 +33,10 @@ const REGISTRATION_FIELDS: ReadonlySet<string> = new Set([
   'skip_consent'
 ]);
 
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /** How a client may authenticate here: what 1.6.22 accepted, and all the previous image can still read. */
 export const CLIENT_AUTH_METHODS = ['none', 'client_secret_basic', 'client_secret_post'] as const;
 

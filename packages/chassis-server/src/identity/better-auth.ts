@@ -32,6 +32,7 @@ import {
   CLIENT_AUTH_METHODS,
   idTokenPersonClaims,
   isClientAuthMethod,
+  isPlainObject,
   normalizeRegistration,
   registeredScopes
 } from './oauth-registration.js';
@@ -1040,12 +1041,19 @@ export function createAuth({
           ctx.path === '/oauth2/create-client' ||
           ctx.path === '/oauth2/update-client'
         ) {
-          const raw = ctx.body as Record<string, unknown> | undefined;
-          // register/create-client carry the fields at the top level;
-          // update-client nests them under `update`.
-          const meta = (raw?.update ?? raw) as Record<string, unknown> | undefined;
+          // update-client alone nests the fields under `update`: an `update` sent to the two others
+          // is a field the library does not know, never where the rules below look.
+          const updating = ctx.path === '/oauth2/update-client';
+          const raw: unknown = ctx.body;
+          const meta: unknown = updating && isPlainObject(raw) ? raw.update : raw;
+          if (!isPlainObject(raw) || !isPlainObject(meta)) {
+            throw new APIError('BAD_REQUEST', {
+              error: 'invalid_client_metadata',
+              error_description: 'The client metadata must be a JSON object'
+            });
+          }
           for (const field of CLIENT_METADATA_URI_FIELDS) {
-            const value = meta?.[field];
+            const value = meta[field];
             if (value != null && value !== '' && !isHttpUrl(value)) {
               throw new APIError('BAD_REQUEST', {
                 error: 'invalid_client_metadata',
@@ -1054,13 +1062,13 @@ export function createAuth({
             }
           }
           // Then the registration is brought back to what this server offers (oauth-registration.ts).
-          if (!isClientAuthMethod(meta?.token_endpoint_auth_method)) {
+          if (!isClientAuthMethod(meta.token_endpoint_auth_method)) {
             throw new APIError('BAD_REQUEST', {
               error: 'invalid_client_metadata',
               error_description: `token_endpoint_auth_method must be one of ${CLIENT_AUTH_METHODS.join(', ')}`
             });
           }
-          if (meta && ctx.path === '/oauth2/update-client') {
+          if (updating) {
             delete meta.backchannel_logout_uri;
             delete meta.backchannel_logout_session_required;
             const [stored] = meta.redirect_uris
@@ -1068,10 +1076,10 @@ export function createAuth({
               : await db
                   .select({ redirectUris: oauthClient.redirectUris })
                   .from(oauthClient)
-                  .where(eq(oauthClient.clientId, String(raw?.client_id ?? '')))
+                  .where(eq(oauthClient.clientId, String(raw.client_id ?? '')))
                   .limit(1);
             meta.application_type = applicationTypeOf(meta.redirect_uris ?? stored?.redirectUris);
-          } else if (meta) {
+          } else {
             const anonymous = ctx.path === '/oauth2/register' && !(await getSessionFromCtx(ctx));
             normalizeRegistration(meta, { anonymous });
             // 1.7 reads an Authorization header here as an initial access token and refuses every one
@@ -1099,9 +1107,10 @@ export function createAuth({
           throw new APIError('NOT_FOUND', { error: 'not_found', error_description: 'Not served here' });
         }
         if (ctx.path === '/oauth2/end-session') {
-          const hint =
-            (ctx.query as { id_token_hint?: unknown } | undefined)?.id_token_hint ??
-            (ctx.body as { id_token_hint?: unknown } | undefined)?.id_token_hint;
+          // Merged as the library merges them: a form's value wins over the address's.
+          const { id_token_hint: hint } = { ...(ctx.query as object), ...(ctx.body as object) } as {
+            id_token_hint?: unknown;
+          };
           if (typeof hint !== 'string' || !hint) {
             throw new APIError('BAD_REQUEST', {
               error: 'invalid_request',
