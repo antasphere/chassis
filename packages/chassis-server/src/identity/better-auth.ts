@@ -35,6 +35,7 @@ import {
   normalizeRegistration
 } from './oauth-registration.js';
 import { verifiedEmailChange } from './email-change.js';
+import { withTwinAccountRows } from './hub-account-row.js';
 import { parseSuperadminEmails } from '../accounts/superadmin.js';
 import { demoPassPlugin, type DemoPassPluginDeps } from './demo-pass-plugin.js';
 // Types only, erased at emit: this package EMITS DECLARATIONS (the app bundled
@@ -949,6 +950,11 @@ export function createAuth({
                 'Password sign-in is reserved for the instance operator on this edition — use "Sign in with Antasphere"'
             });
           }
+        }
+        // A person whose identity sits on two account rows signs in as before (hub-account-row.ts).
+        // The library builds its adapter after every plugin's init, so it is wrapped per request.
+        if (ctx.path === '/callback/:id' || ctx.path === '/sign-in/social' || ctx.path === '/link-social') {
+          ctx.context.internalAdapter = withTwinAccountRows(db, ctx.context.internalAdapter);
         }
         // Cloud edition: what the hub sent back, judged BEFORE the library reads its state row
         // (hub-sso.ts `callbackRefusal`): the hub's own answer, `login_required` above all, must

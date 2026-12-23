@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
-import { createDatabase, createTestApp, readJson, startPostgres, type TestApp } from './helpers.js';
+import { createDatabase, createTestApp, host, readJson, startPostgres, type TestApp } from './helpers.js';
 
 /**
  * PRDCT-2830 / PRDCT-2848: the sign-in library's own wall (3 per 10 seconds
@@ -23,8 +23,8 @@ let app: TestApp;
 type RateLimitCtx = { rateLimit: { enabled: boolean } };
 let authCtx: RateLimitCtx;
 
-const post = (path: string, ip: string, body: unknown) =>
-  app.app.request(`/api/v1/auth${path}`, {
+const post = (path: string, ip: string, body: unknown, on: TestApp = app) =>
+  on.app.request(`/api/v1/auth${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-forwarded-for': ip, origin: 'http://localhost:3000' },
     body: JSON.stringify(body)
@@ -92,15 +92,38 @@ describe('the login wall and the library wall behind it', () => {
     });
     expect(await isChassisWall(eleventh)).toBe(true);
   });
+});
 
-  it('the federated start presents no credential and never meets the login wall', async () => {
-    const ip = '198.51.100.30';
-    for (let i = 0; i < 12; i++) {
-      const res = await post('/sign-in/social', ip, { provider: 'antasphere', callbackURL: '/' });
-      expect(await isChassisWall(res)).toBe(false);
+describe('the federated start (cloud)', () => {
+  let cloud: TestApp;
+  beforeAll(async () => {
+    // A hub that refuses connections: every start is refused, and a refused start still costs nothing.
+    cloud = await createTestApp(await createDatabase(container, 'signin_wall_cloud'), {
+      EDITION: 'cloud',
+      HUB_ISSUER_URL: 'http://127.0.0.1:1',
+      HUB_CLIENT_ID: host.hubClientId,
+      HUB_CLIENT_SECRET: 'integration-test-hub-secret-0001'
+    });
+  });
+  afterAll(async () => {
+    await cloud?.stop();
+  });
+
+  it('presents no credential and never meets the login wall, at either of its addresses', async () => {
+    // The library's own wall on too, as in production: 3 starts per 10 seconds is its default for a
+    // sign-in path, and the start has its own budget (better-auth.ts `rateLimit`).
+    const ctx = (await (cloud.auth as unknown as { $context: Promise<RateLimitCtx> })
+      .$context) as RateLimitCtx;
+    ctx.rateLimit.enabled = true;
+    for (const [path, body] of [
+      ['/sign-in/social', { provider: 'antasphere', callbackURL: '/' }],
       // Its address before Better Auth 1.7, for a dashboard loaded before the tool rolled.
-      const old = await post('/sign-in/oauth2', ip, { providerId: 'antasphere', callbackURL: '/' });
-      expect(await isChassisWall(old)).toBe(false);
+      ['/sign-in/oauth2', { providerId: 'antasphere', callbackURL: '/' }]
+    ] as const) {
+      for (let i = 0; i < 12; i++) {
+        const res = await post(path, '198.51.100.30', body, cloud);
+        expect(res.status).toBe(400);
+      }
     }
   });
 });

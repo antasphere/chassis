@@ -144,6 +144,11 @@ export async function readHubAccountRow(db: Db, userId: string): Promise<HubAcco
     })
     .from(account)
     .where(and(eq(account.userId, userId), eq(account.providerId, HUB_SSO_PROVIDER_ID)));
+  return pickFull(rows);
+}
+
+/** The pick over whole rows. */
+function pickFull<T extends HubAccountRow>(rows: readonly T[]): T | null {
   const picked = pickHubAccountRow(
     rows.map((row) => ({
       id: row.id,
@@ -154,4 +159,41 @@ export async function readHubAccountRow(db: Db, userId: string): Promise<HubAcco
     }))
   );
   return picked === null ? null : (rows.find((row) => row.id === picked.id) ?? null);
+}
+
+/** The two lookups of the sign-in library's internal adapter that resolve a provider's subject to an account row. */
+interface AccountLookups {
+  findUserById: (id: string) => Promise<unknown>;
+  findAccountOwnerByKey: (key: { providerId: string; accountId: string }) => Promise<unknown>;
+  findAccountByKey: (key: { providerId: string; accountId: string }) => Promise<unknown>;
+}
+
+/**
+ * The library's lookups, for a person who holds two rows of ONE identity (PRDCT-3824).
+ *
+ * Better Auth 1.6.22 took the first row it met. 1.7 throws « Multiple accounts match », which the callback answers
+ * `internal_server_error`: every person the header comment describes would be locked out of the tool by the upgrade,
+ * with no act of theirs to get back in. When all the rows of the key belong to one person there is nothing to
+ * decide about WHO signs in, so the row is this file's own pick. Rows of two different people stay the library's to
+ * refuse. Nothing is deleted.
+ */
+export function withTwinAccountRows<T extends AccountLookups>(db: Db, adapter: T): T {
+  const pickTwin = async (key: { providerId: string; accountId: string }) => {
+    const rows = await db
+      .select()
+      .from(account)
+      .where(and(eq(account.providerId, key.providerId), eq(account.accountId, key.accountId)));
+    if (rows.length < 2 || new Set(rows.map((row) => row.userId)).size > 1) return null;
+    return pickFull(rows);
+  };
+  return {
+    ...adapter,
+    findAccountOwnerByKey: async (key: { providerId: string; accountId: string }) => {
+      const row = await pickTwin(key);
+      const user = row ? await adapter.findUserById(row.userId) : null;
+      return row && user ? { kind: 'owned', user, account: row } : adapter.findAccountOwnerByKey(key);
+    },
+    findAccountByKey: async (key: { providerId: string; accountId: string }) =>
+      (await pickTwin(key)) ?? adapter.findAccountByKey(key)
+  };
 }
