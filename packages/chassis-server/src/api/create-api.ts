@@ -1121,7 +1121,7 @@ export function createApiApp<
    *  - `ssoOnly`: the hint-watch discriminator — the user holds an
    *    `antasphere` account row AND no local credential (password) row.
    *    'credential' is better-auth's password-account providerId (pinned
-   *    1.6.15; re-verify on bump). A break-glass-capable operator always
+   *    1.7.30; re-verify on bump). A break-glass-capable operator always
    *    has a credential row (setup mints it), so they are NEVER ssoOnly
    *    and the dashboard's hint-watch can never sign them out.
    *  - `hubDenied`: the organizations the person's last definitive hub

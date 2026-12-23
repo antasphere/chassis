@@ -614,7 +614,7 @@ export class HubSsoService {
    * runs the same fail-closed reconcile as a browser login — the reconcile
    * IS the projection, on the connect path too. User resolution mirrors
    * better-auth's own OAuth linking exactly (oauth2/link-account.mjs on the
-   * pinned 1.6.15):
+   * pinned 1.7.30):
    *
    *  1. account row (providerId='antasphere', accountId=sub) → that user;
    *  2. else a local user holding the asserted email → TRUSTED LINK (D9),

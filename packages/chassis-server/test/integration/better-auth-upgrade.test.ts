@@ -1,4 +1,6 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { createLocalJWKSet, decodeJwt, jwtVerify, type JSONWebKeySet } from 'jose';
@@ -102,6 +104,17 @@ describe('what 1.6.22 wrote is read by 1.7.30', () => {
     };
     expect(context.explicitSchemaCheck).toBeTypeOf('function');
     await context.explicitSchemaCheck!();
+  });
+
+  it('the migration only adds, and runs a second time (a rollback removes its journal row)', async () => {
+    const files = readdirSync(host.migrationsDir).filter((name) => name.endsWith('.sql'));
+    const own = files.filter((name) =>
+      readFileSync(join(host.migrationsDir, name), 'utf8').includes('"oauth_client_assertion"')
+    );
+    expect(own).toHaveLength(1);
+    const sql = readFileSync(join(host.migrationsDir, own[0]!), 'utf8');
+    expect(sql).not.toMatch(/\b(DROP|RENAME|TRUNCATE|DELETE FROM|UPDATE "|SET NOT NULL|SET DATA TYPE)\b/i);
+    for (const statement of sql.split('--> statement-breakpoint')) await app.db.pool.query(statement);
   });
 
   it('a browser session: its signed cookie still opens the instance', async () => {

@@ -173,6 +173,7 @@ export const DEMO_SESSION_REFUSED_AUTH_PATHS: readonly string[] = [
   '/oauth2/register',
   '/oauth2/update-client',
   '/oauth2/client/rotate-secret',
+  '/oauth2/client/rotate-keys',
   '/oauth2/delete-client',
   '/revoke-sessions',
   '/revoke-other-sessions',

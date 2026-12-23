@@ -647,7 +647,7 @@ describe('session TTL split (SL-5): cloud 30d FIXED, oss 365d sliding', () => {
   // The one-login-concept mechanics: a cloud tool session is a PROJECTION of
   // the hub anchor — sliding it would let the anchor die under an active
   // user, so cloud sessions are fixed-duration (disableSessionRefresh, the
-  // 1.6.15 knob) and re-derive silently from the anchor. oss keeps the
+  // 1.7.30 knob) and re-derive silently from the anchor. oss keeps the
   // template's sliding sessions byte-identically.
 
   interface SessionRow {

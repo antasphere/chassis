@@ -47,7 +47,9 @@ so the sources are part of the published surface, not an accident of packaging.
 - **Fail-closed scope allowlist** (`chassis-server/src/middleware/scopes.ts`), **closed sign-up needs three
   switches**, **migrations under a session-scoped advisory lock on a dedicated client**, **the auth
   schema drift guard** (a Better Auth change that alters the schema regenerates `chassis-db/src/auth-schema.ts`
-  and every consumer answers with its snapshot and an additive migration), **the CLI writes through
+  and every consumer answers with its snapshot and an additive migration; the generator is the npm
+  package `auth` at Better Auth's own version, and `chassis-db/src/auth-schema-kept-columns.ts` is the schema-only
+  plugin that keeps a released column the library dropped or tightened, so the previous image still runs), **the CLI writes through
   `safe-write.ts` only**, **a tombstone the boot cannot replay closes the service**, **cloud closes the
   local password-reset surface**, **guest origin is a capability boundary**, **hub-origin workspaces are
   hub-managed**, **a price is a declaration on the route and the chassis names no key**, **the chassis asks
