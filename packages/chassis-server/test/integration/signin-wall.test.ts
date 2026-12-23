@@ -11,7 +11,7 @@ import { createDatabase, createTestApp, readJson, startPostgres, type TestApp } 
  * public IP) then locked that address out for 15 minutes.
  *
  * Pinned here: a library 429 costs the chassis wall nothing; a wrong password
- * still does; the federated start (`sign-in/oauth2`, no credential) is off the
+ * still does; the federated start (`sign-in/social`, no credential) is off the
  * wall. The library's wall is off under NODE_ENV=test, so the suite switches
  * it on in the live auth context, as production has it.
  */
@@ -96,8 +96,11 @@ describe('the login wall and the library wall behind it', () => {
   it('the federated start presents no credential and never meets the login wall', async () => {
     const ip = '198.51.100.30';
     for (let i = 0; i < 12; i++) {
-      const res = await post('/sign-in/oauth2', ip, { providerId: 'antasphere', callbackURL: '/' });
+      const res = await post('/sign-in/social', ip, { provider: 'antasphere', callbackURL: '/' });
       expect(await isChassisWall(res)).toBe(false);
+      // Its address before Better Auth 1.7, for a dashboard loaded before the tool rolled.
+      const old = await post('/sign-in/oauth2', ip, { providerId: 'antasphere', callbackURL: '/' });
+      expect(await isChassisWall(old)).toBe(false);
     }
   });
 });

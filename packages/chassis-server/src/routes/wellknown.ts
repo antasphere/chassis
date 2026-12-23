@@ -1,9 +1,6 @@
 import { Hono, type Context } from 'hono';
-import {
-  oauthProviderAuthServerMetadata,
-  oauthProviderOpenIdConfigMetadata
-} from '@better-auth/oauth-provider';
 import { mcpResourceUrl, type Auth } from '../identity/better-auth.js';
+import { offeredMetadata } from '../identity/oauth-registration.js';
 
 /**
  * Root-level OAuth discovery surface.
@@ -34,15 +31,13 @@ export interface WellKnownDeps {
 export function wellKnownRoutes({ auth, publicBaseUrl, oauthScopes }: WellKnownDeps): Hono {
   const app = new Hono();
 
-  const asMetadata = oauthProviderAuthServerMetadata(auth, {
-    headers: { ...CORS_HEADERS, 'Cache-Control': 'public, max-age=3600' }
-  });
-  const oidcMetadata = oauthProviderOpenIdConfigMetadata(auth, {
-    headers: { ...CORS_HEADERS, 'Cache-Control': 'public, max-age=3600' }
-  });
-
-  app.get('/.well-known/oauth-authorization-server', (c) => asMetadata(c.req.raw));
-  app.get('/.well-known/openid-configuration', (c) => oidcMetadata(c.req.raw));
+  const headers = { ...CORS_HEADERS, 'Cache-Control': 'public, max-age=3600' };
+  app.get('/.well-known/oauth-authorization-server', async (c) =>
+    c.json(offeredMetadata({ ...(await auth.api.getOAuthServerConfig({ asResponse: false })) }), 200, headers)
+  );
+  app.get('/.well-known/openid-configuration', async (c) =>
+    c.json(offeredMetadata({ ...(await auth.api.getOpenIdConfig({ asResponse: false })) }), 200, headers)
+  );
 
   // RFC 9728: served at the origin level AND at the path-aware derivation
   // (clients insert /.well-known/oauth-protected-resource between origin and

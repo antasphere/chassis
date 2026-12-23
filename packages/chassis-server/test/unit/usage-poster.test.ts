@@ -53,7 +53,10 @@ function hub(script: Script, now?: () => number) {
     calls.push({ url, init: init ?? {} });
     if (url.endsWith('/api/v1/auth/oauth2/token')) {
       mints += 1;
-      expect(init?.headers).toMatchObject({ authorization: expect.stringMatching(/^Basic /) });
+      // In the form, never a Basic header: the two hubs of a mixed fleet read that header differently.
+      expect(init?.headers).not.toHaveProperty('authorization');
+      expect(String(init?.body)).toContain('client_id=tool-things');
+      expect(String(init?.body)).toContain(`client_secret=${'s'.repeat(20)}`);
       expect(String(init?.body)).toContain('grant_type=client_credentials');
       expect(String(init?.body)).toContain('scope=usage%3Awrite');
       expect(String(init?.body)).toContain(`resource=${encodeURIComponent(`${ISSUER}/mcp`)}`);

@@ -1,4 +1,4 @@
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, gt, isNull, or } from 'drizzle-orm';
 import { exportJWK, generateKeyPair } from 'jose';
 import { generateRandomString, symmetricDecrypt, symmetricEncrypt } from 'better-auth/crypto';
 import { jwks, type Db } from '@antasphere/chassis-db';
@@ -25,13 +25,27 @@ import { jwks, type Db } from '@antasphere/chassis-db';
  *  - `retireSigningKey` deletes ONE named retired row after the overlap
  *    window; the newest (active signer) is refused.
  *
- * Everything here mirrors the pinned better-auth 1.6.15 jwt plugin
+ * Everything here mirrors the pinned better-auth 1.7.30 jwt plugin
  * (plugins/jwt/{sign,utils,adapter}.mjs) — re-verify the row shape, the
- * newest-key selection, and the /jwks publish filter on ANY bump.
+ * newest-key selection, and the /jwks publish filter on ANY bump. 1.7 signs
+ * with the newest key that has NOT expired (1.6.22 took the newest and minted
+ * one when it had), and keeps the key's algorithm on the row (`alg`; a row from
+ * before the column reads as the configured RS256).
  */
 
 /** The alg the chassis pins in `jwks.keyPairConfig` (identity/better-auth.ts). */
 const SIGNING_ALG = 'RS256';
+
+/** The row the plugin signs with: the newest that has not expired. */
+async function activeSigningKey(db: Db): Promise<{ id: string; privateKey: string } | undefined> {
+  const [latest] = await db
+    .select({ id: jwks.id, privateKey: jwks.privateKey })
+    .from(jwks)
+    .where(or(isNull(jwks.expiresAt), gt(jwks.expiresAt, new Date())))
+    .orderBy(desc(jwks.createdAt))
+    .limit(1);
+  return latest;
+}
 
 export type SigningKeyPreflight =
   { ok: true; kid: string | null } | { ok: false; kid: string; reason: string };
@@ -55,18 +69,13 @@ export function signingKeyPreflightMessage(kid: string): string {
 
 /**
  * Boot preflight: attempt one decrypt of the key the jwt plugin would sign
- * with. Exactly the plugin's selection rule (sign.mjs): newest by createdAt;
- * a missing table-or-row and an EXPIRED newest row are both fine — the next
- * mint creates a fresh key under the current secret.
+ * with. Exactly the plugin's selection rule (sign.mjs): the newest unexpired
+ * row by createdAt; a missing table-or-row and no unexpired row are both fine
+ * — the next mint creates a fresh key under the current secret.
  */
 export async function preflightSigningKey(db: Db, authSecret: string): Promise<SigningKeyPreflight> {
-  const [latest] = await db
-    .select({ id: jwks.id, privateKey: jwks.privateKey, expiresAt: jwks.expiresAt })
-    .from(jwks)
-    .orderBy(desc(jwks.createdAt))
-    .limit(1);
+  const latest = await activeSigningKey(db);
   if (!latest) return { ok: true, kid: null };
-  if (latest.expiresAt && latest.expiresAt < new Date()) return { ok: true, kid: null };
   try {
     // The plugin stores JSON.stringify(symmetricEncrypt(...)) — decrypt takes
     // the JSON.parse'd string (sign.mjs).
@@ -92,6 +101,7 @@ export async function rotateSigningKey(db: Db, authSecret: string): Promise<{ ki
   const kid = generateRandomString(32, 'a-z', 'A-Z', '0-9');
   await db.insert(jwks).values({
     id: kid,
+    alg: SIGNING_ALG,
     publicKey: JSON.stringify(publicWebKey),
     privateKey: JSON.stringify(
       await symmetricEncrypt({ key: authSecret, data: JSON.stringify(privateWebKey) })
@@ -104,16 +114,14 @@ export async function rotateSigningKey(db: Db, authSecret: string): Promise<{ ki
 
 /**
  * Delete ONE retired key by kid, after the overlap window. Refuses the
- * newest row: deleting the active signer would silently re-key the instance
+ * active key: deleting the active signer would silently re-key the instance
  * on the next mint with zero coordination — the exact failure the preflight
  * exists to prevent.
  */
 export async function retireSigningKey(db: Db, kid: string): Promise<void> {
-  const [latest] = await db.select({ id: jwks.id }).from(jwks).orderBy(desc(jwks.createdAt)).limit(1);
-  if (!latest) throw new Error('no signing keys exist');
-  if (latest.id === kid) {
+  if ((await activeSigningKey(db))?.id === kid) {
     throw new Error(
-      `refusing to retire ${kid}: it is the ACTIVE signing key (newest row). ` +
+      `refusing to retire ${kid}: it is the ACTIVE signing key (newest unexpired row). ` +
         'Mint a replacement first with rotate-signing-key, wait out the overlap window, then retire.'
     );
   }

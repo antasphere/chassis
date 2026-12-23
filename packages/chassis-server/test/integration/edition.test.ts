@@ -205,11 +205,11 @@ describe('cloud edition on a fresh database', () => {
 
   it('lands OAuth-callback AS errors on /login (cloud onAPIError.errorURL, SL-1)', async () => {
     // A prompt=none authorize against a hub with no session answers
-    // ?error=login_required at the callback; the genericOAuth callback
-    // redirects AS errors to onAPIError.errorURL BEFORE parseState (1.6.15),
-    // so no state/cookie is needed to pin the landing.
+    // ?error=login_required at the callback; it is judged BEFORE the library
+    // parses the state (hub-sso.ts `callbackRefusal`), so no state/cookie is
+    // needed to pin the landing.
     const res = await app.app.request(
-      '/api/v1/auth/oauth2/callback/antasphere?error=login_required&error_description=Login%20required'
+      '/api/v1/auth/callback/antasphere?error=login_required&error_description=Login%20required'
     );
     expect(res.status).toBe(302);
     const location = res.headers.get('location')!;
@@ -549,7 +549,7 @@ describe('cloud edition closes the OTP entrances (D1 hub-only credentials)', () 
   });
 
   it('refuses the emailOTP session surface (send / sign-in / verify-email) despite the mailer', async () => {
-    // The enumerated 1.6.15 session-minting surface (isOtpSignInPath): the
+    // The enumerated 1.7.30 session-minting surface (isOtpSignInPath): the
     // sign-in mint, the verify-email conditional mint (config insurance),
     // and the send leg (no dead codes get mailed).
     const attempts: Array<[string, Record<string, unknown>]> = [
@@ -576,7 +576,7 @@ describe('cloud edition closes the OTP entrances (D1 hub-only credentials)', () 
     // not registered at all, so /sign-in/social mints no session even with
     // the credentials configured (defense in depth — the audit-completeness
     // guarantee holds by construction, not by "operator didn't set the env
-    // var"). 1.6.15 answers PROVIDER_NOT_FOUND (404) for an unregistered
+    // var"). 1.7.30 answers PROVIDER_NOT_FOUND (404) for an unregistered
     // provider, and no session cookie is set.
     const social = await app.app.request('/api/v1/auth/sign-in/social', jsonIp({ provider: 'google' }));
     expect(social.status).toBe(404);
@@ -841,11 +841,16 @@ describe('oss edition discovery (unchanged)', () => {
     expect('sso' in info.auth).toBe(false);
     expect('hub' in info.auth).toBe(false);
     // And the error surfaces keep their pre-change defaults: the antasphere
-    // callback path does not exist (no genericOAuth plugin registered) and
-    // the better-auth error route renders its own page — no /login redirect
-    // (onAPIError.errorURL is cloud-gated).
-    const cb = await app.app.request('/api/v1/auth/oauth2/callback/antasphere?error=login_required');
-    expect(cb.status).toBe(404);
+    // callback's address before Better Auth 1.7 does not exist, a callback at
+    // the current one is the library's own (it knows no such provider: its own
+    // error page, never /login) and the better-auth error route renders its own
+    // page (onAPIError.errorURL is cloud-gated).
+    const old = await app.app.request('/api/v1/auth/oauth2/callback/antasphere?error=login_required');
+    expect(old.status).toBe(404);
+    const cb = await app.app.request('/api/v1/auth/callback/antasphere?error=login_required');
+    expect(cb.status).toBe(302);
+    expect(cb.headers.get('location')).toContain('/api/v1/auth/error?error=');
+    expect(cb.headers.get('set-cookie')).toBeNull();
     const errRoute = await app.app.request('/api/v1/auth/error?error=probe');
     expect(errRoute.status).toBe(200);
     expect(errRoute.headers.get('content-type')).toContain('text/html');

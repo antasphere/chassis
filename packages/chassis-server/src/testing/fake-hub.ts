@@ -73,6 +73,15 @@ import { exportJWK, generateKeyPair, SignJWT, type JWK } from 'jose';
  *    live access tokens and keeps their refresh families: the next request
  *    answers 401 and a refresh heals it.
  *
+ * WHICH HUB it plays (`start({ hub })`, PRDCT-3824): the one on Better Auth
+ * 1.7.30 by default, or `'1.6.22'`, the hub a rollback brings back. The two
+ * differ where a tool can tell: how a Basic header is read (form-decoded, with
+ * the raw reading kept for older tools, against raw only) and which return
+ * addresses are registered for a tool (`answerAuthorize`: both of its two
+ * callback paths, against the registry's own list alone). Both put the
+ * person's claims in the ID token. Started with a `clientSecret`, every grant
+ * checks it.
+ *
  * Access tokens still carry the TRANSITIONAL advisory org claims the real
  * hub emits through the compat window ({role, workspace_id, …}) — the tool
  * must ignore them, and the suites prove nothing reads them.
@@ -96,6 +105,8 @@ export interface HubTokenOverrides {
    * on (sid-less hints hard-fail at the end-session endpoint).
    */
   idTokenSid?: string | undefined;
+  /** Leave the person's claims (`name`, `email`, `email_verified`) out of the id_token: a hub that does not re-emit them. */
+  idTokenOmitsPerson?: boolean | undefined;
   /**
    * The scope string this user's grant carries, whatever the sign-in
    * requested — e.g. `LEGACY_GRANT_SCOPE` for a person who signed in before
@@ -220,8 +231,17 @@ const SIGNUP_GRANT = 5_000;
 const UUID_RE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
 
+/** The hub a fake plays: the current one, or the one a rollback brings back. */
+export type FakeHubVersion = '1.7.30' | '1.6.22';
+
+/** A tool's two callback paths at the sign-in library: before 1.7, and since. */
+const LEGACY_CALLBACK = /\/api\/v1\/auth\/oauth2\/callback\/([^/]+)$/;
+const CALLBACK = /\/api\/v1\/auth\/callback\/([^/]+)$/;
+
 export class FakeHub {
   readonly codes = new Map<string, HubUserFixture>();
+  /** code → what the authorize request bound it to (`answerAuthorize`): the exchange must say the same. */
+  private readonly codeBindings = new Map<string, { redirectUri: string; nonce: string | null }>();
   /** code → the scope string the grant will carry (see mintCode). */
   private readonly codeScopes = new Map<string, string>();
   /** Body of the most recent token request — pins the `resource` passthrough. */
@@ -398,7 +418,9 @@ export class FakeHub {
     private keys: HubKey[],
     private readonly configuredClientId: string | undefined,
     private readonly configuredClientSecret: string | undefined,
-    private readonly configuredToolSlug: string | undefined
+    private readonly configuredToolSlug: string | undefined,
+    readonly version: FakeHubVersion,
+    private readonly redirectUris: readonly string[]
   ) {}
 
   /**
@@ -422,11 +444,17 @@ export class FakeHub {
        * here exactly as the real hub refuses it (PRDCT-2629).
        */
       toolSlug?: string | undefined;
+      /** The hub to play; the current one when absent. */
+      hub?: FakeHubVersion | undefined;
+      /** The return addresses the registry lists for the tool (`TOOL_REGISTRY[].redirectUris`), read by `answerAuthorize`. */
+      redirectUris?: readonly string[] | undefined;
+      /** Listen on this port (a hub that comes back where it was); any free one when absent. */
+      port?: number | undefined;
     } = {}
   ): Promise<FakeHub> {
     const key = await newKey();
     const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => server.listen(options.port ?? 0, '127.0.0.1', resolve));
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('fake hub failed to bind');
     const hub = new FakeHub(
@@ -435,7 +463,9 @@ export class FakeHub {
       [key],
       options.clientId,
       options.clientSecret,
-      options.toolSlug
+      options.toolSlug,
+      options.hub ?? '1.7.30',
+      options.redirectUris ?? []
     );
     server.on('request', (req, res) => void hub.handle(req, res));
     return hub;
@@ -549,6 +579,21 @@ export class FakeHub {
     this.declaredRoutes.clear();
   }
 
+  /**
+   * A grant the fake did not mint, taken over as a live one (a refresh token
+   * read back from a fixture an earlier version of the tool stored).
+   */
+  adoptRefreshToken(token: string, fixture: HubUserFixture, scope = LEGACY_GRANT_SCOPE): void {
+    this.refreshTokens.set(token, {
+      sub: fixture.sub,
+      clientId: this.clientId,
+      family: `${fixture.sub}:${this.clientId}`,
+      rotatedOut: false,
+      scope,
+      fixture
+    });
+  }
+
   /** Number of refresh-grant presentations seen so far (single-flight pins). */
   /** Whether reuse detection (or `revokeGrants`) tore this (sub, client) family down. */
   isFamilyDead(sub: string, clientId = this.clientId): boolean {
@@ -572,6 +617,47 @@ export class FakeHub {
     this.codes.set(code, fixture);
     this.codeScopes.set(code, fixture.overrides?.scope ?? requestedScope ?? LEGACY_GRANT_SCOPE);
     return code;
+  }
+
+  /** The return addresses this hub accepts for the tool: the registry's, and on the current hub the twin of each. */
+  returnAddresses(): string[] {
+    if (this.version === '1.6.22') return [...this.redirectUris];
+    const twins = this.redirectUris.flatMap((uri) => [
+      uri,
+      uri.replace(LEGACY_CALLBACK, '/api/v1/auth/callback/$1'),
+      uri.replace(CALLBACK, '/api/v1/auth/oauth2/callback/$1')
+    ]);
+    return [...new Set(twins)];
+  }
+
+  /**
+   * What the hub answers an authorize URL for a signed-in person: the address
+   * the browser is sent back to, with a one-shot code (or null when the hub
+   * keeps the person on its own error page: an unregistered return address).
+   */
+  answerAuthorize(authorizeUrl: string, fixture: HubUserFixture): string | null {
+    const url = new URL(authorizeUrl);
+    if (url.origin !== this.issuer || url.pathname !== '/api/v1/auth/oauth2/authorize') return null;
+    const redirectUri = url.searchParams.get('redirect_uri') ?? '';
+    if (url.searchParams.get('client_id') !== this.clientId) return null;
+    if (!this.returnAddresses().includes(redirectUri)) return null;
+    const code = this.mintCode(fixture, url.searchParams.get('scope'));
+    this.codeBindings.set(code, { redirectUri, nonce: url.searchParams.get('nonce') });
+    const back = new URL(redirectUri);
+    back.searchParams.set('code', code);
+    back.searchParams.set('state', url.searchParams.get('state') ?? '');
+    back.searchParams.set('iss', this.issuer);
+    return back.toString();
+  }
+
+  /** Whether a token or introspection request carries the tool's credentials, read as this hub reads them. */
+  private clientAuthenticated(req: IncomingMessage, body: URLSearchParams): boolean {
+    const readings = presentedCredentials(req.headers.authorization, body, this.version);
+    return readings.some(
+      ({ clientId, clientSecret }) =>
+        clientId === this.configuredClientId &&
+        (this.configuredClientSecret === undefined || clientSecret === this.configuredClientSecret)
+    );
   }
 
   /** Sign an access token directly (no HTTP dance); recorded as a live bearer. */
@@ -1435,12 +1521,20 @@ export class FakeHub {
     if (this.tokenMode === 'hang') return this.park(res);
 
     const grantType = body.get('grant_type') ?? (body.get('code') ? 'authorization_code' : '');
-    if (grantType === 'refresh_token') return this.handleRefreshGrant(body, res);
     if (grantType === 'client_credentials') return this.handleClientCredentials(req, body, res);
+    if (this.configuredClientSecret !== undefined && !this.clientAuthenticated(req, body)) {
+      return sendJson(res, 401, { error: 'invalid_client', error_description: 'bad client credentials' });
+    }
+    if (grantType === 'refresh_token') return this.handleRefreshGrant(body, res);
 
     const fixture = this.codes.get(body.get('code') ?? '');
     if (!fixture) {
       return sendJson(res, 400, { error: 'invalid_grant', error_description: 'unknown code' });
+    }
+    const binding = this.codeBindings.get(body.get('code')!);
+    this.codeBindings.delete(body.get('code')!);
+    if (binding && binding.redirectUri !== body.get('redirect_uri')) {
+      return sendJson(res, 400, { error: 'invalid_grant', error_description: 'redirect_uri mismatch' });
     }
     const grantScope = this.codeScopes.get(body.get('code')!) ?? LEGACY_GRANT_SCOPE;
     this.codes.delete(body.get('code')!); // one-shot, like the real thing
@@ -1472,7 +1566,7 @@ export class FakeHub {
     const refreshToken = this.mintRefreshToken(fixture.sub, clientId, grantScope, fixture);
     return sendJson(res, 200, {
       access_token: accessToken,
-      id_token: await this.idToken(fixture, clientId),
+      id_token: await this.idToken(fixture, clientId, binding?.nonce ?? null),
       refresh_token: refreshToken,
       token_type: 'Bearer',
       expires_in: fixture.overrides?.expiresInSeconds ?? this.accessTokenTtlSeconds,
@@ -1486,21 +1580,11 @@ export class FakeHub {
    * scope `usage:write` only. Answers a bearer with no subject.
    */
   private handleClientCredentials(req: IncomingMessage, body: URLSearchParams, res: ServerResponse): void {
-    const basic = /^Basic\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1] ?? null;
-    let clientId = body.get('client_id');
-    let clientSecret = body.get('client_secret');
-    if (basic) {
-      const decoded = Buffer.from(basic, 'base64').toString('utf8');
-      const colon = decoded.indexOf(':');
-      if (colon > 0) {
-        clientId = decodeURIComponent(decoded.slice(0, colon));
-        clientSecret = decodeURIComponent(decoded.slice(colon + 1));
-      }
-    }
-    if (!clientId || !clientSecret || clientId !== this.clientId) {
+    const readings = presentedCredentials(req.headers.authorization, body, this.version);
+    if (!readings.some(({ clientId }) => clientId === this.clientId)) {
       return sendJson(res, 401, { error: 'invalid_client', error_description: 'client auth required' });
     }
-    if (this.configuredClientSecret !== undefined && clientSecret !== this.configuredClientSecret) {
+    if (!this.clientAuthenticated(req, body)) {
       return sendJson(res, 401, { error: 'invalid_client', error_description: 'bad secret' });
     }
     // The real hub (PRDCT-2625): the scope must be EXACTLY usage:write, and
@@ -1685,14 +1769,23 @@ export class FakeHub {
     return token;
   }
 
-  private async idToken(fixture: HubUserFixture, clientId: string): Promise<string> {
+  private async idToken(
+    fixture: HubUserFixture,
+    clientId: string,
+    nonce: string | null = null
+  ): Promise<string> {
     const key = this.signingKey();
     const o = fixture.overrides ?? {};
     const now = Math.floor(Date.now() / 1000);
     return new SignJWT({
-      name: fixture.name ?? 'Fake Hub User',
-      email: fixture.email,
-      email_verified: fixture.emailVerified ?? true,
+      ...(o.idTokenOmitsPerson
+        ? {}
+        : {
+            name: fixture.name ?? 'Fake Hub User',
+            email: fixture.email,
+            email_verified: fixture.emailVerified ?? true
+          }),
+      ...(nonce ? { nonce } : {}),
       ...(o.idTokenSid ? { sid: o.idTokenSid } : {}),
       aud: clientId
     })
@@ -1702,6 +1795,36 @@ export class FakeHub {
       .setIssuedAt(now)
       .setExpirationTime(now + (this.idTokenTtlSeconds ?? o.expiresInSeconds ?? 3600))
       .sign(key.privateKey);
+  }
+}
+
+/**
+ * The credentials a request presents, in the order the hub tries them. The
+ * form is read the same by both hubs. A Basic header is raw to 1.6.22; the
+ * current hub reads it form-decoded (RFC 6749 §2.3.1), then raw, for the tools
+ * that still send it as 1.6.22 read it.
+ */
+function presentedCredentials(
+  authorization: string | undefined,
+  body: URLSearchParams,
+  version: FakeHubVersion
+): Array<{ clientId: string; clientSecret: string }> {
+  const encoded = /^Basic\s+(.+)$/i.exec(authorization ?? '')?.[1];
+  if (!encoded) {
+    const clientId = body.get('client_id');
+    const clientSecret = body.get('client_secret');
+    return clientId && clientSecret ? [{ clientId, clientSecret }] : [];
+  }
+  const text = Buffer.from(encoded, 'base64').toString('utf8');
+  const colon = text.indexOf(':');
+  if (colon <= 0 || colon === text.length - 1) return [];
+  const raw = { clientId: text.slice(0, colon), clientSecret: text.slice(colon + 1) };
+  if (version === '1.6.22') return [raw];
+  try {
+    const decode = (value: string) => decodeURIComponent(value.replace(/\+/g, ' '));
+    return [{ clientId: decode(raw.clientId), clientSecret: decode(raw.clientSecret) }, raw];
+  } catch {
+    return [raw];
   }
 }
 

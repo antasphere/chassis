@@ -137,21 +137,21 @@ export class HubMachineToken {
 
   private async mint(): Promise<string> {
     this.mints += 1;
+    // The credentials travel in the FORM, like the grant's (hub-grant.ts): a hub on Better Auth
+    // 1.6.22 reads a Basic header raw and one on 1.7.30 form-decodes it, so no one header says the
+    // same secret to both when it holds a `+`, a `/` or a `%`. Both read the form the same way.
     const body = new URLSearchParams({
       grant_type: 'client_credentials',
+      client_id: this.opts.clientId,
+      client_secret: this.opts.clientSecret,
       scope: HUB_USAGE_SCOPE,
       resource: this.opts.resource
     });
-    const basic = Buffer.from(`${this.opts.clientId}:${this.opts.clientSecret}`).toString('base64');
     let res: Response;
     try {
       res = await this.fetchImpl(this.tokenUrl, {
         method: 'POST',
-        headers: {
-          'content-type': 'application/x-www-form-urlencoded',
-          accept: 'application/json',
-          authorization: `Basic ${basic}`
-        },
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
         body: body.toString(),
         signal: AbortSignal.timeout(this.timeoutMs)
       });

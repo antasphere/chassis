@@ -1,20 +1,23 @@
 import { betterAuth } from 'better-auth';
 import { APIError } from 'better-auth/api';
-import { createAuthMiddleware } from 'better-auth/api';
+import { createAuthMiddleware, getSessionFromCtx, isAPIError } from 'better-auth/api';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { emailOTP, genericOAuth, jwt, twoFactor } from 'better-auth/plugins';
-import { deleteSessionCookie } from 'better-auth/cookies';
+import { deleteSessionCookie, setSessionCookie } from 'better-auth/cookies';
 import { generateRandomString } from 'better-auth/crypto';
 import { oauthProvider } from '@better-auth/oauth-provider';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import {
   account,
   instanceSettings,
   jwks,
   oauthAccessToken,
   oauthClient,
+  oauthClientAssertion,
+  oauthClientResource,
   oauthConsent,
   oauthRefreshToken,
+  oauthResource,
   session,
   twoFactor as twoFactorTable,
   user,
@@ -23,7 +26,15 @@ import {
   type Db
 } from '@antasphere/chassis-db';
 import type { Env } from '../env.js';
-import { HUB_SSO_PROVIDER_ID, HubSsoLoginError, type HubSsoService } from './hub-sso.js';
+import { HUB_SSO_PROVIDER_ID, HubSsoLoginError, reduceHubStart, type HubSsoService } from './hub-sso.js';
+import {
+  applicationTypeOf,
+  CLIENT_AUTH_METHODS,
+  idTokenPersonClaims,
+  isClientAuthMethod,
+  normalizeRegistration
+} from './oauth-registration.js';
+import { verifiedEmailChange } from './email-change.js';
 import { parseSuperadminEmails } from '../accounts/superadmin.js';
 import { demoPassPlugin, type DemoPassPluginDeps } from './demo-pass-plugin.js';
 // Types only, erased at emit: this package EMITS DECLARATIONS (the app bundled
@@ -355,12 +366,30 @@ function isOtpSignInPath(path: string): boolean {
  *     denial-of-service any logged-in user can trigger from a browser tab.
  *     (The hub-side half of that hardening is PRDCT-1370.)
  *
+ * GET /account-info is a third door to reason 3 on EDITION=cloud: it answers no
+ * token, but refreshes the stored grant first when it is about to expire, so
+ * the before-hook refuses it there too (1.7.30: it takes the row's id).
+ *
  * `ctx.path` is the route pattern, and neither route has path params, so an
  * exact match is enough; startsWith would also swallow future siblings, but
  * an allowlist-shaped closure should deny exactly what it has verified.
  */
 function isProviderGrantPath(path: string): boolean {
   return path === '/get-access-token' || path === '/refresh-token';
+}
+
+/** The context a hook receives. */
+type HookContext = Parameters<Parameters<typeof createAuthMiddleware>[0]>[0];
+
+/** What an endpoint answered: a body, or a redirect that carries no `error` (the library redirects its refusals). */
+function answeredWithoutError(returned: unknown): boolean {
+  if (!isAPIError(returned)) return returned !== undefined && returned !== null;
+  const location = new Headers(returned.headers).get('location');
+  return (
+    returned.statusCode === 302 &&
+    location !== null &&
+    !new URL(location, 'http://relative.invalid').searchParams.has('error')
+  );
 }
 
 function isHttpUrl(value: unknown): boolean {
@@ -451,6 +480,17 @@ export function createAuth({
     return row?.email?.toLowerCase() === email;
   };
 
+  /** A token is audienced to this instance's own `/mcp` (and UserInfo) or it is not minted. */
+  function assertOwnResources(resources: readonly string[] | undefined): void {
+    const userInfo = `${env.PUBLIC_BASE_URL.replace(/\/+$/, '')}${AUTH_BASE_PATH}/oauth2/userinfo`;
+    if ((resources ?? []).some((value) => value !== resource && value !== userInfo)) {
+      throw new APIError('BAD_REQUEST', {
+        error: 'invalid_target',
+        error_description: 'requested resource invalid'
+      });
+    }
+  }
+
   /**
    * The JWT issuance gate (user-scoped credential model): a grant is the
    * USER — "consent to act as you" — so issuance requires only that the
@@ -487,6 +527,28 @@ export function createAuth({
       });
     }
     return { email: user.email };
+  }
+
+  /**
+   * After a successful GET /verify-email that lands an email change: the new
+   * address is verified, the change is audited, and a browser without a
+   * session is signed in (identity/email-change.ts says why this is ours).
+   */
+  async function completeEmailChange(ctx: HookContext): Promise<void> {
+    const change = await verifiedEmailChange(
+      (ctx.query as { token?: unknown } | undefined)?.token,
+      ctx.context.secret
+    );
+    if (!change || !answeredWithoutError(ctx.context.returned)) return;
+    const person = await ctx.context.internalAdapter.findUserById(change.userId);
+    if (!person || person.email !== change.newEmail) return;
+    if (!person.emailVerified) {
+      await ctx.context.internalAdapter.updateUser(person.id, { emailVerified: true });
+      await onAccountEvent?.('email_change', person.id);
+    }
+    if (await getSessionFromCtx(ctx)) return;
+    const created = await ctx.context.internalAdapter.createSession(person.id);
+    if (created) await setSessionCookie(ctx, { session: created, user: { ...person, emailVerified: true } });
   }
 
   return betterAuth({
@@ -541,8 +603,20 @@ export function createAuth({
         loginPage: '/login',
         consentPage: '/oauth/consent',
         scopes: [...oauthScopes],
-        // `resource` (RFC 8707) must be the bundled MCP endpoint — its exact `aud`.
-        validAudiences: [resource],
+        // `resource` (RFC 8707) must be the bundled MCP endpoint — its exact `aud`. Seeded into
+        // `oauth_resource` at init; a row an earlier PUBLIC_BASE_URL left there mints nothing
+        // (`assertOwnResources` in the access-token claims below).
+        resources: [resource],
+        // There is ONE resource here and every client may ask for it, as before 1.7: no client is
+        // linked to it, and with the default (true) every token request would answer invalid_target.
+        enforcePerClientResources: false,
+        // Discovery offers what this server does (oauth-registration.ts); `none` only while
+        // anyone may register, as before.
+        advertisedMetadata: {
+          token_endpoint_auth_methods_supported: CLIENT_AUTH_METHODS.filter(
+            (method) => method !== 'none' || env.OAUTH_DYNAMIC_CLIENT_REGISTRATION
+          )
+        },
         // No M2M clients: every token is bound to a consenting user.
         grantTypes: ['authorization_code', 'refresh_token'],
         // MCP clients (claude.ai, Claude Desktop) register themselves via
@@ -567,7 +641,12 @@ export function createAuth({
         // latency == remaining lifetime. Refresh tokens rotate (reuse detected).
         accessTokenExpiresIn: 900, // 15 min
         refreshTokenExpiresIn: 60 * 60 * 24 * 365, // 365 days (sliding; see the session note)
-        customAccessTokenClaims: async ({ user }) => userAccessClaims(user),
+        customAccessTokenClaims: async ({ user, resources }) => {
+          assertOwnResources(resources);
+          return userAccessClaims(user);
+        },
+        // 1.7 moved the person's claims to UserInfo; an app keeps finding them where it reads them.
+        customIdTokenClaims: ({ user, scopes }) => idTokenPersonClaims(user, scopes),
         // Grants are user-scoped ("act as you"): consents bind NOTHING —
         // the explicit `undefined` referenceId is the no-binding wiring
         // (the plugin type requires the key whenever postLogin exists).
@@ -663,6 +742,9 @@ export function createAuth({
         oauthAccessToken,
         oauthRefreshToken,
         oauthConsent,
+        oauthResource,
+        oauthClientResource,
+        oauthClientAssertion,
         twoFactor: twoFactorTable
       }
     }),
@@ -831,9 +913,18 @@ export function createAuth({
         // — the one fail-open outcome — cached like a success. Enforcement
         // must not be switchable by its subject. (The reconciler now also
         // fails CLOSED on no_link for a principal holding hub-origin rows.)
+        // Since 1.7 the body names the account ROW (`accountId`), so the row says whose link it is.
         if (hubSso && ctx.path === '/unlink-account') {
-          const providerId = (ctx.body as { providerId?: unknown } | undefined)?.providerId;
-          if (providerId === 'antasphere') {
+          const body = ctx.body as { providerId?: unknown; accountId?: unknown } | undefined;
+          const [row] =
+            typeof body?.accountId === 'string'
+              ? await db
+                  .select({ providerId: account.providerId })
+                  .from(account)
+                  .where(eq(account.id, body.accountId))
+                  .limit(1)
+              : [];
+          if (body?.providerId === HUB_SSO_PROVIDER_ID || row?.providerId === HUB_SSO_PROVIDER_ID) {
             throw new APIError('FORBIDDEN', {
               code: 'hub_unlink_forbidden',
               message: 'The Antasphere link cannot be removed on this edition — it is the identity itself'
@@ -859,7 +950,37 @@ export function createAuth({
             });
           }
         }
-        if (isProviderGrantPath(ctx.path)) {
+        // Cloud edition: what the hub sent back, judged BEFORE the library reads its state row
+        // (hub-sso.ts `callbackRefusal`): the hub's own answer, `login_required` above all, must
+        // reach the login page even when the state is gone.
+        if (hubSso && ctx.path === '/callback/:id' && ctx.method === 'GET') {
+          if ((ctx.params as { id?: string } | undefined)?.id === HUB_SSO_PROVIDER_ID) {
+            const refusal = hubSso.callbackRefusal(ctx.query);
+            if (refusal) throw ctx.redirect(refusal);
+          }
+        }
+        // The start of a provider sign-in (both editions). 1.7 lets the CALLER name query
+        // parameters of the provider's page (`additionalParams`), which 1.6.22 never did: they are
+        // dropped, except the one pair the silent start may ask of the hub.
+        if (ctx.path === '/sign-in/social' || ctx.path === '/link-social') {
+          const body = ctx.body as Record<string, unknown> | undefined;
+          if (body && hubSso && body.provider === HUB_SSO_PROVIDER_ID) {
+            // A hub ID token presented here would be an entrance without the hub's callback, the
+            // login scope and the reconcile. The provider is configured without a key set, so the
+            // library refuses it too.
+            if (body.idToken) {
+              throw new APIError('FORBIDDEN', {
+                code: 'id_token_signin_disabled',
+                message: 'Sign in through the Antasphere account page'
+              });
+            }
+            reduceHubStart(body);
+            await hubSso.assertHubAnswers();
+          } else if (body) {
+            delete body.additionalParams;
+          }
+        }
+        if (isProviderGrantPath(ctx.path) || (hubSso && ctx.path === '/account-info')) {
           throw new APIError('FORBIDDEN', {
             code: 'provider_grant_forbidden',
             message: 'This endpoint is disabled — provider tokens are never handed to callers'
@@ -925,6 +1046,51 @@ export function createAuth({
               });
             }
           }
+          // Then the registration is brought back to what this server offers (oauth-registration.ts).
+          if (!isClientAuthMethod(meta?.token_endpoint_auth_method)) {
+            throw new APIError('BAD_REQUEST', {
+              error: 'invalid_client_metadata',
+              error_description: `token_endpoint_auth_method must be one of ${CLIENT_AUTH_METHODS.join(', ')}`
+            });
+          }
+          if (meta && ctx.path === '/oauth2/update-client') {
+            delete meta.backchannel_logout_uri;
+            delete meta.backchannel_logout_session_required;
+            const [stored] = meta.redirect_uris
+              ? []
+              : await db
+                  .select({ redirectUris: oauthClient.redirectUris })
+                  .from(oauthClient)
+                  .where(eq(oauthClient.clientId, String(raw?.client_id ?? '')))
+                  .limit(1);
+            meta.application_type = applicationTypeOf(meta.redirect_uris ?? stored?.redirectUris);
+          } else if (meta) {
+            normalizeRegistration(meta, {
+              anonymous: ctx.path === '/oauth2/register' && !(await getSessionFromCtx(ctx))
+            });
+          }
+        }
+        // This server's resources read plain bearer tokens: a DPoP proof on the token endpoint would
+        // buy a token of a type nothing here accepts. 1.6.22 did not read the header either.
+        if (ctx.path === '/oauth2/token') ctx.headers?.delete('dpop');
+        // 1.7 answers a sign-out without a usable hint with a confirmation page of its own, which
+        // ends the browser's session outside every rule of this product (the hub leg on cloud, a
+        // demo pass's end). An app's hint keeps meaning what it meant: its own session, nothing of
+        // the browser's, and no page.
+        if (ctx.path === '/oauth2/end-session/confirm') {
+          throw new APIError('NOT_FOUND', { error: 'not_found', error_description: 'Not served here' });
+        }
+        if (ctx.path === '/oauth2/end-session') {
+          const hint =
+            (ctx.query as { id_token_hint?: unknown } | undefined)?.id_token_hint ??
+            (ctx.body as { id_token_hint?: unknown } | undefined)?.id_token_hint;
+          if (typeof hint !== 'string' || !hint) {
+            throw new APIError('BAD_REQUEST', {
+              error: 'invalid_request',
+              error_description: 'id_token_hint is required'
+            });
+          }
+          ctx.headers?.delete('cookie');
         }
       }),
       // A successful /change-password or /change-email reaches the after-hook
@@ -941,8 +1107,8 @@ export function createAuth({
         // scope (ADR 015); everything here FAILS CLOSED: no assertion or a
         // failed projection revokes the just-minted session — a cloud login
         // without its hub-asserted workspace projection must not exist.
-        if (hubSso && ctx.path === '/oauth2/callback/:providerId') {
-          const providerId = (ctx as { params?: Record<string, string> }).params?.providerId;
+        if (hubSso && ctx.path === '/callback/:id') {
+          const providerId = (ctx as { params?: Record<string, string> }).params?.id;
           if (providerId === HUB_SSO_PROVIDER_ID) {
             const data = ctx.context.newSession;
             if (!data?.user) return; // error exits mint no session — nothing to assert
@@ -969,6 +1135,19 @@ export function createAuth({
             return;
           }
         }
+        // The previous image reads `oauth_client.public` (it refuses a public client whose column is
+        // null) and 1.7 no longer writes it: written here, so an app that registers now still
+        // works after a rollback.
+        if (ctx.path === '/oauth2/register' || ctx.path === '/oauth2/create-client') {
+          const clientId = (ctx.context.returned as { client_id?: unknown } | null | undefined)?.client_id;
+          if (typeof clientId === 'string') {
+            await db
+              .update(oauthClient)
+              .set({ public: sql`${oauthClient.tokenEndpointAuthMethod} = 'none'` })
+              .where(eq(oauthClient.clientId, clientId));
+          }
+        }
+        if (ctx.path === '/verify-email') await completeEmailChange(ctx);
         if (ctx.path === '/change-password') {
           const userId = ctx.context.session?.user?.id;
           if (userId) await onAccountEvent?.('password_change', userId);
@@ -1091,9 +1270,8 @@ export function createAuth({
     rateLimit: {
       window: 10,
       max: 1000,
-      customRules: {
-        '/sign-in/oauth2': { window: 10, max: 500 }
-      }
+      // The federated start is `/sign-in/social` since 1.7; self-hosted keeps the library's own rule there.
+      customRules: hubSso ? { '/sign-in/social': { window: 10, max: 500 } } : {}
     },
     // Trust the serving origin (works on localhost, previews, any domain)
     // plus the configured public origin behind a TLS-terminating proxy.

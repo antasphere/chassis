@@ -47,8 +47,8 @@ export async function seedLocalWorkspace(app: TestApp, name: string, ownerEmail:
 export async function ssoInitiate(
   app: TestApp
 ): Promise<{ state: string; stateCookie: string; scope: string | null }> {
-  const init = json({ providerId: 'antasphere', callbackURL: '/' });
-  const signIn = await app.app.request('/api/v1/auth/sign-in/oauth2', {
+  const init = json({ provider: 'antasphere', callbackURL: '/' });
+  const signIn = await app.app.request('/api/v1/auth/sign-in/social', {
     ...init,
     headers: { ...init.headers, 'x-forwarded-for': nextIp() }
   });
@@ -67,7 +67,7 @@ export async function ssoDance(app: TestApp, hub: FakeHub, fixture: HubUserFixtu
   const { state, stateCookie, scope } = await ssoInitiate(app);
   const code = hub.mintCode(fixture, scope);
   return app.app.request(
-    `/api/v1/auth/oauth2/callback/antasphere?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+    `/api/v1/auth/callback/antasphere?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
     { headers: { cookie: stateCookie } }
   );
 }

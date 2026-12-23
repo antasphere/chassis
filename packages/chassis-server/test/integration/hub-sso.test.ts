@@ -146,8 +146,8 @@ describe('cloud edition: the SSO entrance', () => {
     // Confidential client: the secret rode the token request too.
     expect(hub.lastTokenRequest?.get('client_secret')).toBe('integration-test-hub-secret-0001');
     // The authorize leg requests the offline grant scopes.
-    const init = json({ providerId: 'antasphere', callbackURL: '/' });
-    const signIn = await app.app.request('/api/v1/auth/sign-in/oauth2', {
+    const init = json({ provider: 'antasphere', callbackURL: '/' });
+    const signIn = await app.app.request('/api/v1/auth/sign-in/social', {
       ...init,
       headers: { ...init.headers, 'x-forwarded-for': sso.nextIp() }
     });
@@ -378,7 +378,7 @@ describe('cloud edition: the SSO entrance', () => {
     const results = await Promise.all(
       dances.map(({ code, state, stateCookie }) =>
         app.app.request(
-          `/api/v1/auth/oauth2/callback/antasphere?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+          `/api/v1/auth/callback/antasphere?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
           { headers: { cookie: stateCookie } }
         )
       )
@@ -417,7 +417,7 @@ describe('cloud edition: the SSO entrance', () => {
     const results = await Promise.all(
       dances.map(({ code, state, stateCookie }) =>
         app.app.request(
-          `/api/v1/auth/oauth2/callback/antasphere?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+          `/api/v1/auth/callback/antasphere?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
           { headers: { cookie: stateCookie } }
         )
       )
@@ -894,7 +894,13 @@ describe('cloud edition: the SSO entrance', () => {
 describe('oss edition: zero SSO surface', () => {
   it('registers no OAuth relying party at all', async () => {
     const app = await createTestApp(await createDatabase(container, 'hub_sso_oss'));
-    // The genericOAuth plugin is absent → its routes do not exist.
+    // The genericOAuth plugin is absent → no such provider, and the two
+    // addresses the hub sign-in had before Better Auth 1.7 do not exist.
+    const start = await app.app.request(
+      '/api/v1/auth/sign-in/social',
+      json({ provider: 'antasphere', callbackURL: '/' })
+    );
+    expect(start.status).toBe(404);
     const res = await app.app.request(
       '/api/v1/auth/sign-in/oauth2',
       json({ providerId: 'antasphere', callbackURL: '/' })

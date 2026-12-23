@@ -597,7 +597,7 @@ export function registerMemberRoutes(api: OpenAPIHono, deps: MemberRouteDeps): v
     }
 
     // Mint the exact stateless JWT GET /verify-email consumes for an email
-    // change ({email: current, updateTo: new, requestType}), signed with the
+    // change ({email: current, updateTo: new, requestType, userId}), signed with the
     // auth secret — Better Auth's own helper, never hand-rolled jose.
     // ⚠️ Consuming this link updates the email AND signs the target in (a
     // session is created when none exists) — it is sign-in-equivalent. Hand
@@ -606,7 +606,9 @@ export function registerMemberRoutes(api: OpenAPIHono, deps: MemberRouteDeps): v
     const expiresAt = new Date(Date.now() + expiresIn * 1000);
     const authCtx = await auth.$context;
     const token = await createEmailVerificationToken(authCtx.secret, target.email, newEmail, expiresIn, {
-      requestType: 'change-email-verification'
+      requestType: 'change-email-verification',
+      // 1.7 binds the change to a person and refuses a token that names none.
+      userId: target.userId
     });
     const verifyUrl = `${publicBaseUrl.replace(/\/+$/, '')}/api/v1/auth/verify-email?token=${token}&callbackURL=%2Faccount`;
 

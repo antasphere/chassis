@@ -18,7 +18,7 @@ import {
 import { account, user } from './auth-schema.js';
 
 // Better Auth owns the shape of user/session/account/verification (generated
-// via @better-auth/cli, snapshot-checked in CI); everything below is domain.
+// via the `auth` CLI, snapshot-checked in CI); everything below is domain.
 export * from './auth-schema.js';
 
 /**

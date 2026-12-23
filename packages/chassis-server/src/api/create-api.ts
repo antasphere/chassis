@@ -65,7 +65,12 @@ import { noStoreAuthenticated } from '../middleware/index.js';
 import { oauthPublicEndpoints } from '../middleware/index.js';
 import { createRequestQuota, emailKeyOf, makeClientIp, rateLimit } from '../middleware/index.js';
 import type { OauthJwtVerifier } from '../identity/index.js';
-import { HUB_SSO_PROVIDER_ID, type HubSsoService } from '../identity/index.js';
+import {
+  HUB_SSO_PROVIDER_ID,
+  registeredClientAuth,
+  socialStartFromLegacy,
+  type HubSsoService
+} from '../identity/index.js';
 import type { HubGrantService } from '../identity/index.js';
 import type { HubLogoutService } from '../identity/index.js';
 import { registerBreakGlassRoutes } from './index.js';
@@ -135,7 +140,10 @@ const AUTH_MOUNT = '/api/v1/auth';
  * roster) is documented in ADR 013's amendment. It runs in a before-hook only
  * as a query mutation, which the endpoint's own parsed query never sees, so it
  * MUST rewrite the request here. Re-verify the token shape and the
- * `change-email-verification` requestType on ANY Better Auth bump.
+ * `change-email-verification` requestType on ANY Better Auth bump (1.7.30: the
+ * token also carries `userId`, and one that names no person is refused; a link
+ * mailed or minted before the bump names none, so it is re-signed here with
+ * the person its address points at, for the time it had left).
  */
 /**
  * Constrain a verify-email redirect Location to the instance's own origin
@@ -189,10 +197,10 @@ async function rewriteChangeEmailCollision(
   } catch {
     return request; // a bad token is Better Auth's to reject (uniform error redirect)
   }
-  const email = payload.email;
-  const updateTo = payload.updateTo;
+  const { email, updateTo, requestType } = payload;
   if (
-    payload.requestType !== 'change-email-verification' ||
+    typeof requestType !== 'string' ||
+    !['change-email-verification', 'change-email-confirmation'].includes(requestType) ||
     typeof email !== 'string' ||
     typeof updateTo !== 'string' ||
     email === updateTo
@@ -203,6 +211,18 @@ async function rewriteChangeEmailCollision(
     const authCtx = await auth.$context;
     const target = await authCtx.internalAdapter.findUserByEmail(email);
     if (!target) return request; // user_not_found — uniform on both branches
+    if (payload.userId === undefined) {
+      const secondsLeft = Math.max(1, Math.floor(Number(payload.exp) - Date.now() / 1000));
+      const named = await createEmailVerificationToken(authCtx.secret, email, updateTo, secondsLeft, {
+        requestType,
+        userId: target.user.id
+      });
+      url.searchParams.set('token', named);
+      request = new Request(url.toString(), request);
+    } else if (payload.userId !== target.user.id) {
+      return request; // the address changed hands since: Better Auth refuses it
+    }
+    if (requestType !== 'change-email-verification') return request;
     // A signed-in NON-target redirectOnErrors identically on both branches, so
     // only the state that actually reaches the update needs neutralizing.
     const session = await auth.api.getSession({ headers: request.headers }).catch(() => null);
@@ -213,7 +233,8 @@ async function rewriteChangeEmailCollision(
     // then updates the row to its own value (no 23505) and runs the full
     // success path off the rewritten request.
     const noopToken = await createEmailVerificationToken(authCtx.secret, email, email, 3600, {
-      requestType: 'change-email-verification'
+      requestType: 'change-email-verification',
+      userId: target.user.id
     });
     url.searchParams.set('token', noopToken);
     return new Request(url.toString(), request);
@@ -535,14 +556,16 @@ export function createApiApp<
   // credential was actually refused keeps the brute-force budget identical and
   // makes the owner's own successful sign-ins free.
   //
-  // The federated start (`/auth/sign-in/oauth2`, the silent start toward the
-  // hub) presents no credential: it only answers the hub's authorize URL, and
-  // the hub checks the person with its own wall. It stays off this one, so a
-  // wall drained by wrong passwords behind a shared address does not also
-  // close the hub sign-in to everyone behind it (PRDCT-2830).
+  // The federated start (`/auth/sign-in/social` on cloud, where the hub is the
+  // only provider; `/auth/sign-in/oauth2`, its address before Better Auth 1.7,
+  // answered below) presents no credential: it only answers the hub's authorize
+  // URL, and the hub checks the person with its own wall. It stays off this
+  // one, so a wall drained by wrong passwords behind a shared address does not
+  // also close the hub sign-in to everyone behind it (PRDCT-2830). Self-hosted
+  // keeps the wall on its social start.
   const loginWall = rateLimit(limiters.login, clientIp, emailKeyOf, { consumeOn: 'failure' });
   api.use('/auth/sign-in/*', (c, next) =>
-    c.req.path.endsWith('/auth/sign-in/oauth2') ? next() : loginWall(c, next)
+    deps.hubSso && /\/auth\/sign-in\/(social|oauth2)$/.test(c.req.path) ? next() : loginWall(c, next)
   );
   api.use('/auth/email-otp/*', rateLimit(limiters.otp, clientIp, emailKeyOf));
   api.use('/auth/sign-up/*', rateLimit(limiters.login, clientIp));
@@ -565,6 +588,11 @@ export function createApiApp<
   api.use('/auth/delete-user', rateLimit(limiters.login, clientIp));
   api.use('/auth/oauth2/register', rateLimit(limiters.oauthRegister, clientIp));
   api.use('/auth/oauth2/token', rateLimit(limiters.oauthToken, clientIp));
+  // A connected app keeps the way it presents its secret (identity/oauth-client-auth.ts):
+  // behind the walls above, in front of the sign-in library.
+  for (const path of ['/auth/oauth2/token', '/auth/oauth2/introspect', '/auth/oauth2/revoke']) {
+    api.use(path, registeredClientAuth(db));
+  }
   api.use('/setup', rateLimit(limiters.setup, clientIp));
   api.use('/invitations/accept', rateLimit(limiters.invitationAccept, clientIp));
   api.use('/invitations/lookup', rateLimit(limiters.invitationAccept, clientIp));
@@ -751,6 +779,40 @@ export function createApiApp<
     );
     return c.json({ status: true, user: null }, 200);
   });
+  if (hubSso) {
+    // The two addresses of the hub sign-in before Better Auth 1.7 (PRDCT-3824), for the browser
+    // that was on this tool while it rolled. The START of a dashboard loaded before is answered as
+    // the new one, through the same handler and so behind the same rules. The RETURN of a sign-in
+    // begun before cannot be finished (the code is bound to the old address): the person lands on
+    // the login page, with the hub's own error when it sent one, and signs in again.
+    api.post('/auth/sign-in/oauth2', async (c) => {
+      let body: unknown = null;
+      try {
+        body = JSON.parse((await readRequestBodyOnce(c)) ?? '');
+      } catch {
+        // The body guard answered a malformed JSON already; anything else is an empty start.
+      }
+      const url = new URL(c.req.url);
+      url.pathname = `${AUTH_MOUNT}/sign-in/social`;
+      const headers = new Headers(c.req.raw.headers);
+      headers.delete('content-length');
+      headers.set('content-type', 'application/json');
+      const start = new Request(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(socialStartFromLegacy(body))
+      });
+      return hubSso.runWithLoginScope(() => auth.handler(start));
+    });
+    api.get(`/auth/oauth2/callback/${HUB_SSO_PROVIDER_ID}`, (c) =>
+      c.redirect(
+        hubSso.loginErrorUrl(
+          c.req.query('error') || 'sso_sign_in_interrupted',
+          c.req.query('error') ? c.req.query('error_description') : undefined
+        )
+      )
+    );
+  }
   api.on(['GET', 'POST'], '/auth/*', (c) =>
     hubSso ? hubSso.runWithLoginScope(() => auth.handler(c.req.raw)) : auth.handler(c.req.raw)
   );
