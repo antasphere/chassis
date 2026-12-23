@@ -557,7 +557,7 @@ async function assemblePlatform<
   // The connected apps' rows Better Auth 1.6 wrote, said in 1.7's words
   // (identity/oauth-rows-carry-over.ts). Skipped while migrations are pending:
   // the columns may not exist, and the instance refuses readiness then anyway.
-  if (!migrationsPending) await carryOauthRowsOver(db.db, mcpResourceUrl(env.PUBLIC_BASE_URL));
+  if (!migrationsPending) await carryOauthRowsOver(db.db, mcpResourceUrl(env.PUBLIC_BASE_URL), logger);
 
   // OPS-3 (PRDCT-1357): replay the erasure tombstone before the app serves.
   // A restore from an older dump brings erased users back; the tombstone

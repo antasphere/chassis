@@ -33,6 +33,7 @@ const AUTH = '/api/v1/auth';
 let container: StartedPostgreSqlContainer;
 let app: TestApp;
 let mailer: RecordingEmailDriver;
+let databaseUrl: string;
 
 let ip = 0;
 const from = () => ({ 'x-forwarded-for': `10.62.${Math.floor(++ip / 250)}.${(ip % 250) + 1}` });
@@ -55,7 +56,7 @@ beforeAll(async () => {
   container = await startPostgres();
   mailer = new RecordingEmailDriver();
   // The database as the previous image left it, then the first boot of this one on it.
-  const databaseUrl = await createDatabase(container, 'ba_upgrade');
+  databaseUrl = await createDatabase(container, 'ba_upgrade');
   const before = await createTestApp(databaseUrl);
   await seed1622(before.db.pool, old.rows);
   // A client the previous image read as public from `public` alone.
@@ -63,6 +64,14 @@ beforeAll(async () => {
     `INSERT INTO oauth_client (id, client_id, public, redirect_uris, scopes, grant_types, response_types)
      SELECT 'no-method', 'client-without-a-method', true, redirect_uris, scopes, grant_types, response_types
      FROM oauth_client WHERE client_id = $1`,
+    [old.clients.public.clientId]
+  );
+  // And two it did not: naming no method either, but not marked public.
+  await before.db.pool.query(
+    `INSERT INTO oauth_client (id, client_id, public, redirect_uris, scopes)
+     SELECT other.app, other.app, other.marked, redirect_uris, scopes
+     FROM oauth_client, (VALUES ('marked-confidential', false), ('not-marked', NULL)) AS other (app, marked)
+     WHERE client_id = $1`,
     [old.clients.public.clientId]
   );
   await before.stop();
@@ -159,9 +168,51 @@ describe('what 1.6.22 wrote is read by 1.7.30', () => {
        WHERE client_id = $1 RETURNING id`,
       [old.clients.post.clientId]
     );
-    await carryOauthRowsOver(app.db.db, RESOURCE);
-    const after = await app.db.pool.query(`SELECT resources FROM oauth_consent WHERE id = $1`, [rows[0].id]);
-    expect(after.rows).toEqual([{ resources: null }]);
+    const resources = async () =>
+      (await app.db.pool.query(`SELECT resources FROM oauth_consent WHERE id = $1`, [rows[0].id])).rows[0]
+        .resources;
+    await carryOauthRowsOver(app.db.db, RESOURCE, app.logger);
+    expect(await resources()).toBeNull();
+    // A resource on record is never replaced, whatever else the row lacks.
+    await app.db.pool.query(
+      `UPDATE oauth_consent SET resources = '{https://recorded.example/mcp}', requested_user_info_claims = NULL
+       WHERE id = $1`,
+      [rows[0].id]
+    );
+    await carryOauthRowsOver(app.db.db, RESOURCE, app.logger);
+    expect(await resources()).toEqual(['https://recorded.example/mcp']);
+  });
+
+  it('a consent somebody holds does not keep the tool from starting: it is logged, and carried by the next boot', async () => {
+    const { rows } = await app.db.pool.query(
+      `UPDATE oauth_consent SET resources = NULL, requested_user_info_claims = NULL
+       WHERE client_id = $1 RETURNING id`,
+      [old.clients.basic.clientId]
+    );
+    const resources = async () =>
+      (await app.db.pool.query(`SELECT resources FROM oauth_consent WHERE id = $1`, [rows[0].id])).rows[0]
+        .resources;
+    const warned: string[] = [];
+    const logger = { ...app.logger, warn: (_: unknown, message: string) => warned.push(message) };
+    const holder = await app.db.pool.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query(`SELECT 1 FROM oauth_consent WHERE id = $1 FOR UPDATE`, [rows[0].id]);
+      await carryOauthRowsOver(app.db.db, RESOURCE, logger as unknown as typeof app.logger);
+      expect(warned).toEqual([expect.stringContaining('not carried over')]);
+      const started = await createTestApp(databaseUrl);
+      try {
+        expect((await started.app.request('/readyz')).status).toBe(200);
+      } finally {
+        await started.stop();
+      }
+      expect(await resources()).toBeNull();
+    } finally {
+      await holder.query('ROLLBACK');
+      holder.release();
+    }
+    await carryOauthRowsOver(app.db.db, RESOURCE, app.logger);
+    expect(await resources()).toEqual([RESOURCE]);
   });
 
   it('a boot that waits for its migrations rewrites no row, and stays up to say so', async () => {
@@ -190,6 +241,17 @@ describe('what 1.6.22 wrote is read by 1.7.30', () => {
       resource: RESOURCE
     });
     expect(res.status).toBe(200);
+  });
+
+  it('a client naming no method and not marked public is left as it is: a boot makes nobody public', async () => {
+    const { rows } = await app.db.pool.query(
+      `SELECT client_id, public, token_endpoint_auth_method AS method FROM oauth_client
+       WHERE client_id IN ('marked-confidential', 'not-marked') ORDER BY client_id`
+    );
+    expect(rows).toEqual([
+      { client_id: 'marked-confidential', public: false, method: null },
+      { client_id: 'not-marked', public: null, method: null }
+    ]);
   });
 
   it.runIf(host.identity.apiKeyPrefix === FIXTURE_KEY_PREFIX)('an API key', async () => {
@@ -908,6 +970,39 @@ describe('what the server says and answers', () => {
       ]);
     } finally {
       await closed.stop();
+    }
+  });
+
+  it('a caller adds nothing of its own to Google’s page on a self-hosted instance', async () => {
+    const google = await createTestApp(await createDatabase(container, 'ba_upgrade_google'), {
+      GOOGLE_CLIENT_ID: 'fixture-google-id',
+      GOOGLE_CLIENT_SECRET: 'fixture-google-secret'
+    });
+    try {
+      const page = async (extra: Record<string, unknown>) => {
+        const res = await google.app.request(
+          `${AUTH}/sign-in/social`,
+          json({ provider: 'google', callbackURL: '/', ...extra })
+        );
+        expect(res.status).toBe(200);
+        const url = new URL((await readJson(res)).url);
+        expect(url.origin).toBe('https://accounts.google.com');
+        const params = Object.fromEntries(url.searchParams);
+        // The two that differ from one start to the next.
+        expect(params.state && params.code_challenge).toBeTruthy();
+        return { ...params, state: '', code_challenge: '' };
+      };
+      const plain = await page({});
+      const hostile = {
+        hd: 'elsewhere.example',
+        prompt: 'none',
+        access_type: 'offline',
+        login_hint: 'x@y.z'
+      };
+      expect(await page({ additionalParams: hostile })).toEqual(plain);
+      expect(await page({ additionalData: hostile })).toEqual(plain);
+    } finally {
+      await google.stop();
     }
   });
 
