@@ -726,9 +726,9 @@ export function createAuth({
     // error answers (`?error=login_required` from a prompt=none authorize,
     // `?error=access_denied`, …) land on the same page from the before-hook,
     // state or no state (hub-sso.ts `callbackRefusal`); without either the
-    // person would dead-end on better-auth's own /error page. The dashboard maps the ?error=… code to copy (and the
-    // silent-connect lattice treats the login_required family as a quiet
-    // hint-clear, Stage E). oss stays byte-identical: key absent, the
+    // person would dead-end on better-auth's own /error page. The dashboard
+    // maps the ?error=… code to copy (and the silent-connect lattice treats the
+    // login_required family as a quiet hint-clear, Stage E). oss stays byte-identical: key absent, the
     // pre-change default error landing untouched.
     ...(hubSso ? { onAPIError: { errorURL: env.PUBLIC_BASE_URL.replace(/\/+$/, '') + '/login' } } : {}),
     database: drizzleAdapter(db, {
