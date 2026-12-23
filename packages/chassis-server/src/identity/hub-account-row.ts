@@ -161,6 +161,12 @@ function pickFull<T extends HubAccountRow>(rows: readonly T[]): T | null {
   return picked === null ? null : (rows.find((row) => row.id === picked.id) ?? null);
 }
 
+/** The requests (their auth context) that met one identity on rows of two people. */
+const SHARED = new WeakSet<object>();
+
+/** Whether this request met one identity on the rows of two different people: nobody is signed in, an operator decides. */
+export const sharedBetweenPeople = (context: object): boolean => SHARED.has(context);
+
 /** The two lookups of the sign-in library's internal adapter that resolve a provider's subject to an account row. */
 interface AccountLookups {
   findUserById: (id: string) => Promise<unknown>;
@@ -175,15 +181,20 @@ interface AccountLookups {
  * `internal_server_error`: every person the header comment describes would be locked out of the tool by the upgrade,
  * with no act of theirs to get back in. When all the rows of the key belong to one person there is nothing to
  * decide about WHO signs in, so the row is this file's own pick. Rows of two different people stay the library's to
- * refuse. Nothing is deleted.
+ * refuse, and `sharedBetweenPeople` then says why. Nothing is deleted.
  */
-export function withTwinAccountRows<T extends AccountLookups>(db: Db, adapter: T): T {
+export function withTwinAccountRows<T extends AccountLookups>(db: Db, context: { internalAdapter: T }): T {
+  const adapter = context.internalAdapter;
   const pickTwin = async (key: { providerId: string; accountId: string }) => {
     const rows = await db
       .select()
       .from(account)
       .where(and(eq(account.providerId, key.providerId), eq(account.accountId, key.accountId)));
-    if (rows.length < 2 || new Set(rows.map((row) => row.userId)).size > 1) return null;
+    if (rows.length < 2) return null;
+    if (new Set(rows.map((row) => row.userId)).size > 1) {
+      SHARED.add(context);
+      return null;
+    }
     return pickFull(rows);
   };
   return {

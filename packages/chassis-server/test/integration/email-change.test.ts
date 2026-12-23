@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { desc, eq } from 'drizzle-orm';
+import { createEmailVerificationToken } from 'better-auth/api';
 import { auditLog } from '@antasphere/chassis-db';
 import {
   createDatabase,
@@ -145,6 +146,12 @@ describe('with a delivering email driver (recording)', () => {
     // Nothing changed yet — the link does the change.
     expect((await userRow(app, OWNER.email))?.verified).toBe(false);
 
+    const { rows: live } = await app.db.pool.query(
+      `SELECT count(*)::int AS n FROM session s JOIN "user" u ON u.id = s.user_id WHERE u.email = $1`,
+      [OWNER.email]
+    );
+    const sessionsBefore = live[0].n as number;
+
     // Consume the link (browser flow: still signed in). It redirects to the
     // callbackURL and flips email + emailVerified.
     const verify = await app.app.request(linkOf(mailer.sent[0]!), { headers: { cookie: ownerCookie } });
@@ -154,6 +161,13 @@ describe('with a delivering email driver (recording)', () => {
 
     expect(await userRow(app, OWNER.email)).toBeNull();
     expect(await userRow(app, OWNER_NEW_EMAIL)).toEqual({ email: OWNER_NEW_EMAIL, verified: true });
+
+    // Signed in already: the landing adds no second session.
+    const sessions = await app.db.pool.query(
+      `SELECT count(*)::int AS n FROM session s JOIN "user" u ON u.id = s.user_id WHERE u.email = $1`,
+      [OWNER_NEW_EMAIL]
+    );
+    expect(sessions.rows[0].n).toBe(sessionsBefore);
 
     // Old sessions survive the change (nothing is revoked).
     const me = await readJson(await app.app.request('/api/v1/me', { headers: { cookie: ownerCookie } }));
@@ -207,6 +221,21 @@ describe('with a delivering email driver (recording)', () => {
     expect(verify.status).toBeLessThan(400);
     expect(await userRow(app, MEMBER_A.email)).toBeNull();
     expect(await userRow(app, newEmail)).toEqual({ email: newEmail, verified: true });
+  });
+
+  it('a confirmation link mailed before Better Auth 1.7, which names no person, still sends the second mail', async () => {
+    mailer.sent.length = 0;
+    const token = await createEmailVerificationToken(
+      (await app.auth.$context).secret,
+      MEMBER_B.email,
+      'memberb2@ec.test',
+      600,
+      { requestType: 'change-email-confirmation' }
+    );
+    const confirm = await app.app.request(`/api/v1/auth/verify-email?token=${token}&callbackURL=%2Faccount`);
+    expect(confirm.headers.get('location')).toBe('/account');
+    expect(mailer.sent.map((mail) => mail.to)).toEqual(['memberb2@ec.test']);
+    expect((await userRow(app, MEMBER_B.email))?.email).toBe(MEMBER_B.email);
   });
 
   it('does not reveal whether an email exists: duplicate target is a mail-free no-op 200', async () => {
@@ -331,6 +360,49 @@ describe('no email driver (default): the admin change link', () => {
     expect(reuse.status).toBeGreaterThanOrEqual(300);
     expect(reuse.status).toBeLessThan(400);
     expect(reuse.headers.get('location')).toContain('error=');
+    // …and signs its bearer in no second time.
+    expect(reuse.headers.get('set-cookie') ?? '').not.toMatch(/session_token=[^;]/);
+  });
+
+  it('a link whose address now belongs to someone else signs nobody in, and changes nobody', async () => {
+    const people = [1, 2].map((n) => ({
+      email: `moved${n}@ecadm.test`,
+      name: `Moved ${n}`,
+      password: 'adm-moved-password-1'
+    }));
+    for (const person of people) await addUser(app, ownerCookie, person);
+    const { members } = await readJson(
+      await app.app.request('/api/v1/members', { headers: { cookie: ownerCookie } })
+    );
+    const first = members.find((m: { email: string }) => m.email === people[0]!.email);
+    const mint = async (newEmail: string) =>
+      (
+        await readJson(
+          await app.app.request(`/api/v1/members/${first.id}/change-email-link`, {
+            ...json({ newEmail }),
+            headers: { 'content-type': 'application/json', cookie: ownerCookie }
+          })
+        )
+      ).verifyUrl as string;
+    const links = [await mint('free@ecadm.test'), await mint('taken@ecadm.test')];
+    // The first person moves away, the second takes their address, and one target is taken meanwhile.
+    const move = (from: string, to: string) =>
+      app.db.pool.query(`UPDATE "user" SET email = $2 WHERE email = $1`, [from, to]);
+    await move(people[0]!.email, 'elsewhere@ecadm.test');
+    await move(people[1]!.email, people[0]!.email);
+    await addUser(app, ownerCookie, {
+      email: 'taken@ecadm.test',
+      name: 'T',
+      password: 'adm-taken-password-1'
+    });
+    for (const link of links) {
+      const res = await app.app.request(link);
+      expect(res.headers.get('location')).toContain('error=');
+      expect(res.headers.get('set-cookie') ?? '').not.toMatch(/session_token=[^;]/);
+    }
+    expect(await userRow(app, 'elsewhere@ecadm.test')).not.toBeNull();
+    expect(await userRow(app, people[0]!.email)).not.toBeNull();
+    expect(await userRow(app, 'free@ecadm.test')).toBeNull();
   });
 
   it('refuses minting to non-admins, admin-on-owner, unknown members, and taken emails', async () => {

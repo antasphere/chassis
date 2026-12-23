@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { createLocalJWKSet, decodeJwt, jwtVerify, type JSONWebKeySet } from 'jose';
 import { createEmailVerificationToken } from 'better-auth/api';
+import { carryOauthRowsOver } from '@antasphere/chassis-server/identity';
 import { FIXTURE_KEY_PREFIX, fixture, seed1622, type FixtureClient } from './better-auth-1622.js';
 import {
   createDatabase,
@@ -53,8 +54,19 @@ const basic = (id: string, secret: string) => ({
 beforeAll(async () => {
   container = await startPostgres();
   mailer = new RecordingEmailDriver();
-  app = await createTestApp(await createDatabase(container, 'ba_upgrade'), {}, { email: mailer });
-  await seed1622(app.db.pool, old.rows);
+  // The database as the previous image left it, then the first boot of this one on it.
+  const databaseUrl = await createDatabase(container, 'ba_upgrade');
+  const before = await createTestApp(databaseUrl);
+  await seed1622(before.db.pool, old.rows);
+  // A client the previous image read as public from `public` alone.
+  await before.db.pool.query(
+    `INSERT INTO oauth_client (id, client_id, public, redirect_uris, scopes, grant_types, response_types)
+     SELECT 'no-method', 'client-without-a-method', true, redirect_uris, scopes, grant_types, response_types
+     FROM oauth_client WHERE client_id = $1`,
+    [old.clients.public.clientId]
+  );
+  await before.stop();
+  app = await createTestApp(databaseUrl, {}, { email: mailer });
 }, 240_000);
 
 afterAll(async () => {
@@ -66,8 +78,8 @@ afterAll(async () => {
 async function codeFor(
   clientId: string,
   cookie: string,
-  extra: Record<string, string> = {}
-): Promise<{ code: string | null; location: string; verifier: string }> {
+  extra: Record<string, string | string[]> = {}
+): Promise<{ code: string | null; location: string; verifier: string; asked: string | null }> {
   const verifier = randomBytes(48).toString('base64url');
   const params = new URLSearchParams({
     response_type: 'code',
@@ -77,14 +89,18 @@ async function codeFor(
     state: 'upgrade',
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     code_challenge_method: 'S256',
-    resource: RESOURCE,
-    ...extra
+    resource: RESOURCE
   });
+  for (const [key, values] of Object.entries(extra)) {
+    params.delete(key);
+    for (const value of [values].flat()) params.append(key, value);
+  }
   const target = async (res: Response) =>
     res.status === 302 ? (res.headers.get('location') ?? '') : ((await readJson(res)).url as string);
-  let location = await target(
+  const first = await target(
     await app.app.request(`${AUTH}/oauth2/authorize?${params}`, { headers: { cookie, ...from() } })
   );
+  let location = first;
   if (location.includes('/oauth/consent?')) {
     const consent = await app.app.request(
       `${AUTH}/oauth2/consent`,
@@ -94,7 +110,15 @@ async function codeFor(
     const body = await readJson(consent);
     location = body.redirect_uri ?? body.url;
   }
-  return { code: new URL(location, 'http://x.invalid').searchParams.get('code'), location, verifier };
+  return {
+    code: new URL(location, 'http://x.invalid').searchParams.get('code'),
+    location,
+    verifier,
+    // The scopes the consent page put to the person; null when it was not shown.
+    asked: first.includes('/oauth/consent?')
+      ? new URL(first, 'http://x.invalid').searchParams.get('scope')
+      : null
+  };
 }
 
 describe('what 1.6.22 wrote is read by 1.7.30', () => {
@@ -121,6 +145,37 @@ describe('what 1.6.22 wrote is read by 1.7.30', () => {
     const me = await app.app.request('/api/v1/me', { headers: { cookie: old.sessionCookie } });
     expect(me.status).toBe(200);
     expect((await readJson(me)).user.email).toBe(old.owner.email);
+  });
+
+  it('a consent given then is still given: the app signs in again and asks nobody', async () => {
+    for (const { clientId } of [old.clients.public, old.clients.basic, old.clients.post]) {
+      const { code, asked } = await codeFor(clientId, old.sessionCookie);
+      expect(asked).toBeNull();
+      expect(code).toBeTruthy();
+    }
+    // A consent 1.7 wrote records what it covers, and is left as it is by the next boot.
+    const { rows } = await app.db.pool.query(
+      `UPDATE oauth_consent SET resources = NULL, requested_user_info_claims = '{}'
+       WHERE client_id = $1 RETURNING id`,
+      [old.clients.post.clientId]
+    );
+    await carryOauthRowsOver(app.db.db, RESOURCE);
+    const after = await app.db.pool.query(`SELECT resources FROM oauth_consent WHERE id = $1`, [rows[0].id]);
+    expect(after.rows).toEqual([{ resources: null }]);
+  });
+
+  it('a client marked public and naming no method is public', async () => {
+    const clientId = 'client-without-a-method';
+    const { code, verifier } = await codeFor(clientId, old.sessionCookie);
+    const res = await token({
+      grant_type: 'authorization_code',
+      code: code!,
+      redirect_uri: REDIRECT_URI,
+      client_id: clientId,
+      code_verifier: verifier,
+      resource: RESOURCE
+    });
+    expect(res.status).toBe(200);
   });
 
   it.runIf(host.identity.apiKeyPrefix === FIXTURE_KEY_PREFIX)('an API key', async () => {
@@ -244,12 +299,20 @@ describe('what 1.6.22 wrote is read by 1.7.30', () => {
       [p.clientId, {}, basic(p.clientId, 'wrong-secret')],
       [p.clientId, {}, basic(p.clientId, b.clientSecret!)],
       [open.clientId, { client_id: open.clientId, client_secret: 'made-up-secret' }, {}],
-      // Both transports at once stay ambiguous, right secret or not.
+      // A Basic header that does not verify is refused whatever the form says, and one that does is
+      // no answer for a form naming another client.
       [
         b.clientId,
         { client_id: b.clientId, client_secret: b.clientSecret! },
+        basic(b.clientId, 'wrong-secret')
+      ],
+      [
+        b.clientId,
+        { client_id: p.clientId, client_secret: p.clientSecret! },
         basic(b.clientId, b.clientSecret!)
-      ]
+      ],
+      [open.clientId, { client_id: open.clientId }, basic(open.clientId, 'made-up-secret')],
+      [open.clientId, { client_id: open.clientId }, { authorization: 'Basic' }]
     ];
     for (const [clientId, form, headers] of attempts) {
       const res = await token(
@@ -285,6 +348,51 @@ describe('what 1.6.22 wrote is read by 1.7.30', () => {
       current.set(clientId, body.refresh_token);
     }
     await store(rows[0].client_secret);
+  });
+
+  it('the header and the form both carrying the credentials: the header wins, as it did', async () => {
+    const { basic: b, post: p } = old.clients;
+    for (const [client, formSecret] of [
+      [b, b.clientSecret!],
+      [b, 'an older secret'],
+      [p, p.clientSecret!]
+    ] as const) {
+      const res = await token(
+        {
+          grant_type: 'refresh_token',
+          refresh_token: current.get(client.clientId)!,
+          client_id: client.clientId,
+          client_secret: formSecret,
+          resource: RESOURCE
+        },
+        basic(client.clientId, client.clientSecret!)
+      );
+      const body = await readJson(res);
+      expect(res.status, JSON.stringify(body)).toBe(200);
+      current.set(client.clientId, body.refresh_token);
+    }
+  });
+
+  it('an Authorization of another scheme is not read on the token endpoint, as it was not', async () => {
+    const { public: open, post: p } = old.clients;
+    for (const [client, form] of [
+      [open, {}],
+      [p, { client_secret: p.clientSecret! }]
+    ] as Array<[FixtureClient, Record<string, string>]>) {
+      const res = await token(
+        {
+          grant_type: 'refresh_token',
+          refresh_token: current.get(client.clientId)!,
+          client_id: client.clientId,
+          resource: RESOURCE,
+          ...form
+        },
+        { authorization: 'Bearer something-else' }
+      );
+      const body = await readJson(res);
+      expect(res.status, JSON.stringify(body)).toBe(200);
+      current.set(client.clientId, body.refresh_token);
+    }
   });
 
   it('introspection and revocation take the same two transports', async () => {
@@ -379,6 +487,13 @@ describe('the one audience of this instance', () => {
     expect((await readJson(res)).error).toBe('invalid_target');
   });
 
+  it('an empty resource names none, as before', async () => {
+    const { code, location } = await codeFor(old.clients.public.clientId, old.sessionCookie, {
+      resource: ''
+    });
+    expect(code, location).toBeTruthy();
+  });
+
   it('a resource row left from another PUBLIC_BASE_URL mints nothing', async () => {
     const stale = 'http://an-earlier-address.example/mcp';
     await app.db.pool.query(
@@ -386,17 +501,26 @@ describe('the one audience of this instance', () => {
       [stale]
     );
     const clientId = old.clients.public.clientId;
-    const { code, verifier } = await codeFor(clientId, old.sessionCookie, { resource: stale });
-    const res = await token({
-      grant_type: 'authorization_code',
-      code: code ?? 'none',
-      redirect_uri: REDIRECT_URI,
-      client_id: clientId,
-      code_verifier: verifier,
-      resource: stale
-    });
-    expect(res.status).toBe(400);
-    expect((await readJson(res)).error).toBe('invalid_target');
+    // Alone, and asked beside ours.
+    for (const resource of [[stale], [RESOURCE, stale], [stale, RESOURCE]]) {
+      const { code, verifier } = await codeFor(clientId, old.sessionCookie, { resource });
+      expect(code).toBeTruthy();
+      const form = new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: code!,
+        redirect_uri: REDIRECT_URI,
+        client_id: clientId,
+        code_verifier: verifier
+      });
+      for (const value of resource) form.append('resource', value);
+      const res = await app.app.request(`${AUTH}/oauth2/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', ...from() },
+        body: form
+      });
+      expect(res.status).toBe(400);
+      expect((await readJson(res)).error).toBe('invalid_target');
+    }
     const { rows } = await app.db.pool.query(
       `SELECT count(*)::int AS n FROM oauth_refresh_token WHERE $1 = ANY(resources)`,
       [stale]
@@ -459,6 +583,50 @@ describe('an app that registers now', () => {
       expect(body.client_secret).toBeUndefined();
       expect(await publicColumn(body.client_id)).toBe(true);
     }
+  });
+
+  it('the scopes it registers with are its limit: stored, answered and enforced', async () => {
+    const asked = `openid ${host.scopes.read}`;
+    for (const cookie of [undefined, old.sessionCookie]) {
+      const res = await register({ scope: asked, token_endpoint_auth_method: 'none' }, cookie);
+      expect(res.status).toBe(201);
+      const body = await readJson(res);
+      expect(body.scope).toBe(asked);
+      const { rows } = await app.db.pool.query(`SELECT scopes FROM oauth_client WHERE client_id = $1`, [
+        body.client_id
+      ]);
+      expect(rows[0].scopes).toEqual(asked.split(' '));
+      // Naming no scope at authorize asks for those, never for every one the server knows.
+      expect((await codeFor(body.client_id, old.sessionCookie, { scope: [] })).asked).toBe(asked);
+      const wider = await codeFor(body.client_id, old.sessionCookie, {
+        scope: `openid ${host.scopes.write}`
+      });
+      expect(wider.code).toBeNull();
+      expect(wider.asked).toBeNull();
+      expect(wider.location).toContain('error=invalid_scope');
+    }
+    // Asking for none gets the published list, asking for an unknown one nothing.
+    const { scopes_supported: all } = await readJson(
+      await app.app.request('/.well-known/oauth-authorization-server')
+    );
+    for (const body of [{}, { scope: '' }]) {
+      expect((await readJson(await register(body))).scope).toBe(all.join(' '));
+    }
+    expect((await register({ scope: 'openid made:up' })).status).toBe(400);
+    // The other door, a signed-in person's create-client, keeps what was asked too.
+    const created = await app.app.request(
+      `${AUTH}/oauth2/create-client`,
+      json({ client_name: 'made', redirect_uris: [REDIRECT_URI], scope: asked }, old.sessionCookie)
+    );
+    expect((await readJson(created)).scope).toBe(asked);
+  });
+
+  it('an Authorization header on an anonymous registration is not read, as it was not', async () => {
+    const res = await app.app.request(`${AUTH}/oauth2/register`, {
+      ...json({ client_name: 'now', redirect_uris: [REDIRECT_URI] }),
+      headers: { 'content-type': 'application/json', ...from(), authorization: 'Bearer something-else' }
+    });
+    expect(res.status).toBe(201);
   });
 
   it('a signed-in registrant may hold a secret, marked for the previous image too', async () => {
@@ -532,6 +700,16 @@ describe('an app that registers now', () => {
     for (const claim of ['email', 'email_verified', 'name', 'given_name', 'family_name']) {
       expect(now[claim], claim).toEqual(before[claim]);
     }
+    // The person's own state, not a constant: an unverified address is said unverified.
+    await app.db.pool.query(`UPDATE "user" SET email_verified = false`);
+    const again = await token({
+      grant_type: 'refresh_token',
+      refresh_token: grant.refresh_token,
+      client_id,
+      resource: RESOURCE
+    });
+    expect(decodeJwt((await readJson(again)).id_token).email_verified).toBe(false);
+    await app.db.pool.query(`UPDATE "user" SET email_verified = true`);
   });
 });
 
@@ -553,6 +731,21 @@ describe('what the server says and answers', () => {
       expect(Object.keys(now).filter((key) => /dpop|backchannel|signing_alg_values/.test(key))).toEqual([
         'id_token_signing_alg_values_supported'
       ]);
+    }
+  });
+
+  it('names no public client when nobody may register one', async () => {
+    const closed = await createTestApp(await createDatabase(container, 'ba_upgrade_closed'), {
+      OAUTH_DYNAMIC_CLIENT_REGISTRATION: 'false'
+    });
+    try {
+      const doc = await readJson(await closed.app.request('/.well-known/oauth-authorization-server'));
+      expect(doc.token_endpoint_auth_methods_supported).toEqual([
+        'client_secret_basic',
+        'client_secret_post'
+      ]);
+    } finally {
+      await closed.stop();
     }
   });
 

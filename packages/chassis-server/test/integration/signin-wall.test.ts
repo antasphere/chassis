@@ -94,6 +94,18 @@ describe('the login wall and the library wall behind it', () => {
   });
 });
 
+describe('the social start (self-hosted)', () => {
+  it('stays on the login wall: the eleventh refused start from one address meets it', async () => {
+    const answers: boolean[] = [];
+    for (let i = 0; i < 11; i++) {
+      answers.push(
+        await isChassisWall(await post('/sign-in/social', '198.51.100.40', { provider: 'nobody' }))
+      );
+    }
+    expect(answers).toEqual([...Array<boolean>(10).fill(false), true]);
+  });
+});
+
 describe('the federated start (cloud)', () => {
   let cloud: TestApp;
   beforeAll(async () => {

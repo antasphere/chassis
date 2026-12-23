@@ -311,6 +311,25 @@ describe('AUTH_SECRET rotation vs OAuth token signing (ADR 023)', () => {
     expect(res.status).toBe(200);
   });
 
+  it('a newer key that has expired is not the active one: the live key below it is the one refused', async () => {
+    const client = createDb(dbUrl);
+    try {
+      const live = (await jwksKids()).at(-1)!;
+      const expired = 'expired-and-newest';
+      await app.db.pool.query(
+        `INSERT INTO jwks (id, public_key, private_key, created_at, expires_at)
+         SELECT $2, public_key, private_key, now() + interval '1 minute', now() - interval '1 day'
+         FROM jwks WHERE id = $1`,
+        [live, expired]
+      );
+      await expect(retireSigningKey(client.db, live)).rejects.toThrow(/ACTIVE signing key/);
+      expect(await preflightSigningKey(client.db, SECRET_B)).toEqual({ ok: true, kid: live });
+      await retireSigningKey(client.db, expired);
+    } finally {
+      await client.pool.end();
+    }
+  });
+
   it('retiring the old key removes it from /jwks and its tokens stop verifying; the ACTIVE key is refused', async () => {
     const client = createDb(dbUrl);
     try {

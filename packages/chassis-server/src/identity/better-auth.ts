@@ -32,10 +32,11 @@ import {
   CLIENT_AUTH_METHODS,
   idTokenPersonClaims,
   isClientAuthMethod,
-  normalizeRegistration
+  normalizeRegistration,
+  registeredScopes
 } from './oauth-registration.js';
 import { verifiedEmailChange } from './email-change.js';
-import { withTwinAccountRows } from './hub-account-row.js';
+import { sharedBetweenPeople, withTwinAccountRows } from './hub-account-row.js';
 import { parseSuperadminEmails } from '../accounts/superadmin.js';
 import { demoPassPlugin, type DemoPassPluginDeps } from './demo-pass-plugin.js';
 // Types only, erased at emit: this package EMITS DECLARATIONS (the app bundled
@@ -954,7 +955,7 @@ export function createAuth({
         // A person whose identity sits on two account rows signs in as before (hub-account-row.ts).
         // The library builds its adapter after every plugin's init, so it is wrapped per request.
         if (ctx.path === '/callback/:id' || ctx.path === '/sign-in/social' || ctx.path === '/link-social') {
-          ctx.context.internalAdapter = withTwinAccountRows(db, ctx.context.internalAdapter);
+          ctx.context.internalAdapter = withTwinAccountRows(db, ctx.context);
         }
         // Cloud edition: what the hub sent back, judged BEFORE the library reads its state row
         // (hub-sso.ts `callbackRefusal`): the hub's own answer, `login_required` above all, must
@@ -1071,9 +1072,20 @@ export function createAuth({
                   .limit(1);
             meta.application_type = applicationTypeOf(meta.redirect_uris ?? stored?.redirectUris);
           } else if (meta) {
-            normalizeRegistration(meta, {
-              anonymous: ctx.path === '/oauth2/register' && !(await getSessionFromCtx(ctx))
-            });
+            const anonymous = ctx.path === '/oauth2/register' && !(await getSessionFromCtx(ctx));
+            normalizeRegistration(meta, { anonymous });
+            // 1.7 reads an Authorization header here as an initial access token and refuses every one
+            // (none is configured); 1.6.22 did not read it.
+            if (anonymous) ctx.headers?.delete('authorization');
+          }
+        }
+        // An empty `resource` names none: 1.6.22 did not read it at authorize, 1.7 refuses it.
+        if (ctx.path === '/oauth2/authorize') {
+          for (const asked of [ctx.query, ctx.body] as Array<Record<string, unknown> | undefined>) {
+            if (!asked || asked.resource === undefined) continue;
+            const named = [asked.resource].flat().filter((value) => value !== '');
+            if (named.length === 0) delete asked.resource;
+            else if (Array.isArray(asked.resource)) asked.resource = named;
           }
         }
         // This server's resources read plain bearer tokens: a DPoP proof on the token endpoint would
@@ -1117,7 +1129,14 @@ export function createAuth({
           const providerId = (ctx as { params?: Record<string, string> }).params?.id;
           if (providerId === HUB_SSO_PROVIDER_ID) {
             const data = ctx.context.newSession;
-            if (!data?.user) return; // error exits mint no session — nothing to assert
+            if (!data?.user) {
+              // Error exits mint no session — nothing to assert. One of them has a name of ours: a
+              // hub identity that sits on two PEOPLE, which the library answers as a server error.
+              if (sharedBetweenPeople(ctx.context)) {
+                throw ctx.redirect(hubSso.loginErrorUrl('sso_identity_conflict'));
+              }
+              return;
+            }
             const assertion = hubSso.takeAssertion();
             try {
               if (!assertion) {
@@ -1143,14 +1162,20 @@ export function createAuth({
         }
         // The previous image reads `oauth_client.public` (it refuses a public client whose column is
         // null) and 1.7 no longer writes it: written here, so an app that registers now still
-        // works after a rollback.
+        // works after a rollback. The scopes a dynamic registration asked for are written back in the
+        // same statement (`registeredScopes`): they are the app's limit at authorize.
         if (ctx.path === '/oauth2/register' || ctx.path === '/oauth2/create-client') {
-          const clientId = (ctx.context.returned as { client_id?: unknown } | null | undefined)?.client_id;
-          if (typeof clientId === 'string') {
+          const answer = ctx.context.returned as Record<string, unknown> | null | undefined;
+          if (typeof answer?.client_id === 'string') {
+            const scopes = ctx.path === '/oauth2/register' ? registeredScopes(ctx.body) : null;
             await db
               .update(oauthClient)
-              .set({ public: sql`${oauthClient.tokenEndpointAuthMethod} = 'none'` })
-              .where(eq(oauthClient.clientId, clientId));
+              .set({
+                public: sql`${oauthClient.tokenEndpointAuthMethod} = 'none'`,
+                ...(scopes ? { scopes } : {})
+              })
+              .where(eq(oauthClient.clientId, answer.client_id));
+            if (scopes) return ctx.json({ ...answer, scope: scopes.join(' ') });
           }
         }
         if (ctx.path === '/verify-email') await completeEmailChange(ctx);

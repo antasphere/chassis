@@ -63,6 +63,18 @@ export function normalizeRegistration(body: Record<string, unknown>, opts: { ano
   if (opts.anonymous) body.token_endpoint_auth_method = 'none';
 }
 
+/**
+ * The scopes a registration asked for, or null when it asked for none (the
+ * library's default list is then what it gets). 1.7 validates what was asked
+ * and stores every allowed scope instead: what an app registers with is its
+ * limit, so the after-hook writes this back.
+ */
+export function registeredScopes(body: unknown): string[] | null {
+  const scope = (body as { scope?: unknown } | null | undefined)?.scope;
+  const scopes = typeof scope === 'string' ? scope.split(' ').filter(Boolean) : [];
+  return scopes.length > 0 ? scopes : null;
+}
+
 /** Members 1.7 publishes for capabilities this server does not offer (see the header comment). */
 const UNOFFERED_METADATA = [
   'dpop_signing_alg_values_supported',

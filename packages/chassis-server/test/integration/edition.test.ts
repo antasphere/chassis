@@ -879,6 +879,16 @@ describe('oss edition discovery (unchanged)', () => {
     const body = await readJson(social);
     expect(typeof body.url).toBe('string');
     expect(body.url).toContain('accounts.google.com');
+
+    // The caller names no parameter of the provider's page (Better Auth 1.7 would let it).
+    const hostile = await app.app.request('/api/v1/auth/sign-in/social', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'google', additionalParams: { hd: 'evil.example', prompt: 'none' } })
+    });
+    const { searchParams } = new URL((await readJson(hostile)).url);
+    expect(searchParams.has('hd')).toBe(false);
+    expect(searchParams.has('prompt')).toBe(false);
     await app.stop();
   });
 });

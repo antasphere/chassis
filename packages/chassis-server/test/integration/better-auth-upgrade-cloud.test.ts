@@ -1,3 +1,4 @@
+import { createServer as createHttpServer } from 'node:http';
 import { createServer, type Server } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
@@ -348,6 +349,25 @@ describe('the doors of the sign-in', () => {
     expect(rows).toHaveLength(0);
   });
 
+  it('one hub identity on two people signs nobody in, and says so in words the login page has', async () => {
+    const twin = personOf(6);
+    const other = personOf(7);
+    await signIn(app, hub, twin);
+    await signIn(app, hub, other);
+    await app.db.pool.query(
+      `INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at)
+       SELECT 'shared-row', $1, 'antasphere', user_id, now(), now() FROM account WHERE account_id = $2`,
+      [twin.sub, other.sub]
+    );
+    const { callback } = await signIn(app, hub, twin);
+    await expectFailedLogin(app, callback, '/login?error=sso_identity_conflict');
+    const { rows } = await app.db.pool.query(`SELECT count(*)::int AS n FROM account WHERE account_id = $1`, [
+      twin.sub
+    ]);
+    expect(rows[0].n).toBe(2);
+    await app.db.pool.query(`DELETE FROM account WHERE id = 'shared-row'`);
+  });
+
   it('a callback naming another issuer is refused', async () => {
     const res = await post(app, '/sign-in/social', { provider: 'antasphere', callbackURL: '/files' });
     const back = new URL(hub.answerAuthorize((await readJson(res)).url, person)!);
@@ -379,9 +399,19 @@ describe('the doors of the sign-in', () => {
     expect(crossSite.status).toBe(403);
     expect((await post(app, start.path, { providerId: 'google', callbackURL: '/' })).status).toBe(404);
     expect((await post(app, start.path, [])).status).toBeGreaterThanOrEqual(400);
-    const offsite = await post(app, start.path, { ...start.body, callbackURL: 'https://evil.example/' });
-    // The library's own check of the address is off under NODE_ENV=test; the state keeps what it was given.
-    expect([200, 403]).toContain(offsite.status);
+    // The library checks the return addresses itself, but not under NODE_ENV=test: switched on for
+    // these two, as production has it.
+    const context = (await app.auth.$context) as unknown as { skipOriginCheck: boolean };
+    context.skipOriginCheck = false;
+    try {
+      for (const field of ['callbackURL', 'errorCallbackURL']) {
+        const offsite = await post(app, start.path, { ...start.body, [field]: 'https://evil.example/' });
+        expect(offsite.status, field).toBe(403);
+      }
+      expect((await post(app, start.path, start.body)).status).toBe(200);
+    } finally {
+      context.skipOriginCheck = true;
+    }
   });
 
   it('a sign-in begun before the bump comes back to the login page, never to a missing one', async () => {
@@ -436,6 +466,28 @@ describe('a hub that does not answer', () => {
     } finally {
       await app.stop();
       await hub?.stop();
+    }
+  });
+
+  it('answering 503: the sign-in is not started', async () => {
+    const ailing = createHttpServer((_req, res) => {
+      res.statusCode = 503;
+      res.end();
+    });
+    await new Promise<void>((resolve) => ailing.listen(0, '127.0.0.1', resolve));
+    const address = ailing.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    const app = await createTestApp(
+      await createDatabase(container, 'ba_cloud_hub_503'),
+      cloudEnv(`http://127.0.0.1:${port}`)
+    );
+    try {
+      const refused = await post(app, '/sign-in/social', { provider: 'antasphere', callbackURL: '/' });
+      expect(refused.status).toBe(400);
+      expect((await readJson(refused)).code).toBe('INVALID_OAUTH_CONFIGURATION');
+    } finally {
+      await app.stop();
+      ailing.close();
     }
   });
 

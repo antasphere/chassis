@@ -17,12 +17,19 @@ import { readRequestBodyOnce } from '../middleware/body-once.js';
  * request is handed on carrying the SAME credentials in the client's
  * registered method, correctly encoded.
  *
- * It never admits anything: a secret that matches nothing, a public client, an
- * ambiguous request (both transports, a repeated key) and an assertion are all
- * handed on exactly as they came, for the library to judge.
+ * Two more habits 1.6.22 allowed and 1.7.30 refuses are kept: the header and
+ * the form both carrying the credentials (the header won: once it verifies, the
+ * form's copy is dropped, unless the form names another client), and an
+ * `Authorization` of another scheme (`Bearer …`, which it did not read here).
+ *
+ * It never admits anything: a secret that matches nothing, a public client, a
+ * repeated key and an assertion are all handed on as they came, for the
+ * library to judge, and a Basic header that does not verify stays on the
+ * request, whatever the form says.
  */
 
 const BASIC = /^Basic +(.*)$/i;
+const BASIC_SCHEME = /^\s*Basic(\s|$)/i;
 const FORM = /^application\/x-www-form-urlencoded\b/i;
 
 interface Reading {
@@ -60,7 +67,15 @@ function basicReadings(encoded: string): { decoded: Reading | null; raw: Reading
  * The request the library should read: the same one, or one carrying the same
  * credentials the way the client registered. `body` is the form as text.
  */
-export async function withRegisteredClientAuth(db: Db, request: Request, body: string): Promise<Request> {
+export async function withRegisteredClientAuth(db: Db, received: Request, body: string): Promise<Request> {
+  let request = received;
+  const foreign = received.headers.get('authorization');
+  if (foreign !== null && !BASIC_SCHEME.test(foreign)) {
+    const headers = new Headers(received.headers);
+    headers.delete('authorization');
+    request = new Request(received.url, { method: received.method, headers, body });
+  }
+
   const form = new URLSearchParams(body);
   const present = (key: string) => form.getAll(key).filter((v) => v.length > 0);
   if (present('client_assertion').length > 0 || present('client_assertion_type').length > 0) return request;
@@ -74,7 +89,7 @@ export async function withRegisteredClientAuth(db: Db, request: Request, body: s
   let wellFormedBasic: Reading | null = null;
   if (authorization) {
     const encoded = BASIC.exec(authorization)?.[1];
-    if (encoded === undefined || formSecrets.length > 0) return request;
+    if (encoded === undefined) return request;
     const readings = basicReadings(encoded);
     if (!readings) return request;
     wellFormedBasic = readings.decoded;
@@ -92,11 +107,16 @@ export async function withRegisteredClientAuth(db: Db, request: Request, body: s
       .limit(1);
     if (!client?.secret || !oauthSecretMatches(candidate.clientSecret, client.secret)) continue;
 
+    // A secret in the form beside a header that verifies: the header wins, as it did. A form that
+    // names another client is no second copy of these credentials.
+    const copyInForm = authorization !== null && formSecrets.length > 0;
+    if (copyInForm && formIds[0] !== undefined && formIds[0] !== candidate.clientId) return request;
+
     const registered = client.method ?? 'client_secret_basic';
     const headers = new Headers(request.headers);
     headers.delete('content-length');
     if (registered === 'client_secret_basic') {
-      if (candidate === wellFormedBasic) return request;
+      if (candidate === wellFormedBasic && !copyInForm) return request;
       form.delete('client_id');
       form.delete('client_secret');
       const pair = `${formEncode(candidate.clientId)}:${formEncode(candidate.clientSecret)}`;
