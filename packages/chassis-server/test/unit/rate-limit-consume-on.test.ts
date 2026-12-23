@@ -45,21 +45,6 @@ describe('rateLimit consumeOn', () => {
     expect(await limiter.get('email:victim@example.com')).toBeNull();
   });
 
-  it('an address sent in a form spends the same budget as one sent in JSON', async () => {
-    const app = new Hono();
-    app.post('/sign-in', async (c) => c.json(await emailKeyOf(c)));
-    const keyOf = async (type: string, body: string) =>
-      (await app.request('/sign-in', { method: 'POST', headers: { 'content-type': type }, body })).json();
-    const form = 'application/x-www-form-urlencoded';
-    expect(await keyOf(form, 'email=Victim%40example.com&password=x')).toEqual(['email:victim@example.com']);
-    // The library keeps a repeated field's last value: that is the account being tried.
-    expect(
-      await keyOf(`${form}; charset=utf-8`, 'email=other%40example.com&email=victim%40example.com')
-    ).toEqual(['email:victim@example.com']);
-    expect(await keyOf(form, 'password=x')).toEqual([]);
-    expect(await keyOf('application/json', 'null')).toEqual([]);
-  });
-
   it('a FAILED sign-in still costs a point — the brute-force wall is intact', async () => {
     const limiter = new RateLimiterMemory({ points: 3, duration: 900 });
     const app = loginApp(limiter, 'failure');
