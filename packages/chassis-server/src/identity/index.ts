@@ -55,8 +55,13 @@ export {
   type HubConnectAssertion,
   HubSsoLoginError,
   HubSsoService,
+  reduceHubStart,
+  socialStartFromLegacy,
   ssoAuthorizationUrlParams
 } from './hub-sso.js';
+export { carryOauthRowsOver } from './oauth-rows-carry-over.js';
+export { registeredClientAuth, withRegisteredClientAuth } from './oauth-client-auth.js';
+export { applicationTypeOf, normalizeRegistration, offeredMetadata } from './oauth-registration.js';
 export {
   type HubCreateOrgResult,
   type HubOrgCreator,

@@ -186,7 +186,7 @@ describe('the full dance', () => {
         response_types: ['code']
       })
     });
-    // Better Auth 1.6.15 answers 200 (not RFC 7591's 201) — both fine here.
+    // 201 since Better Auth 1.7 (RFC 7591), 200 before — both fine here.
     expect([200, 201]).toContain(res.status);
     expect(res.headers.get('access-control-allow-origin')).toBe('*');
     const body = await readJson(res);

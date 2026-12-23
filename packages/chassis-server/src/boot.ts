@@ -33,7 +33,7 @@ import { DEFAULT_FEDERATION_DIALS, HubOrgReconciler, type HubFederationDials } f
 import { pruneOversized } from './identity/hub-reconcile.js';
 import { createToolProjects, resolveProjectTeams } from './projects/index.js';
 import { OauthJwtVerifier } from './identity/index.js';
-import { preflightSigningKey } from './identity/index.js';
+import { carryOauthRowsOver, preflightSigningKey } from './identity/index.js';
 import { mcpRoutes } from './mcp/index.js';
 import { wellKnownRoutes } from './routes/index.js';
 import { instanceSettings, user as userTable, workspaceMembers, workspaces } from '@antasphere/chassis-db';
@@ -553,6 +553,11 @@ async function assemblePlatform<
         }
       : {})
   });
+
+  // The connected apps' rows Better Auth 1.6 wrote, said in 1.7's words
+  // (identity/oauth-rows-carry-over.ts). Skipped while migrations are pending:
+  // the columns may not exist, and the instance refuses readiness then anyway.
+  if (!migrationsPending) await carryOauthRowsOver(db.db, mcpResourceUrl(env.PUBLIC_BASE_URL), logger);
 
   // OPS-3 (PRDCT-1357): replay the erasure tombstone before the app serves.
   // A restore from an older dump brings erased users back; the tombstone

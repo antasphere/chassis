@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { JWTPayload } from 'jose';
 import { and, eq, ne } from 'drizzle-orm';
+import { APIError } from 'better-auth/api';
 import type { GenericOAuthConfig } from 'better-auth/plugins';
 import { account, user as userTable, userOnboarding, type Db } from '@antasphere/chassis-db';
 import type { Logger } from '../logger.js';
@@ -41,8 +42,10 @@ import type { LoginAccessToken } from './hub-user-client.js';
 /**
  * providerId of the hub relying party — the discovery method name in
  * `/api/v1/instance`, the better-auth callback path segment
- * (`/api/v1/auth/oauth2/callback/antasphere` — the redirect URI in the
- * hub's TOOL_REGISTRY entry), and the D9 trusted-provider key.
+ * (`/api/v1/auth/callback/antasphere` since Better Auth 1.7, one of the two
+ * return addresses the hub registers for a tool; it was
+ * `/api/v1/auth/oauth2/callback/antasphere` before), and the D9
+ * trusted-provider key.
  */
 export const HUB_SSO_PROVIDER_ID = 'antasphere';
 
@@ -206,22 +209,59 @@ export const HUB_SSO_CONNECT_SCOPE = 'sso:connect';
 
 /**
  * Strict whitelist for per-call authorize params (the SL-1 silent-connect
- * seam): the dashboard's silent auto-connect passes
- * `additionalData: { prompt: 'none' }` on `POST /sign-in/oauth2`, and the
- * ONLY thing that may ever reach the hub's authorize URL from that
- * caller-controlled blob is the literal `prompt=none` pair — anything else
- * (other prompt values, extra keys) is dropped. Verified on better-auth
- * 1.6.15 (re-verify on ANY bump): `authorizationUrlParams` may be a
- * FUNCTION of the endpoint ctx (generic-oauth/types.d.mts), the sign-in
- * body carries `additionalData` (generic-oauth/routes.mjs — also threaded
- * into the state blob), and the function's return is applied to the
- * authorization URL via `createAuthorizationURL`'s `additionalParams`.
+ * seam): the ONLY thing a caller may ever add to the hub's authorize URL is
+ * the literal `prompt=none` pair, asked as `additionalParams` (the dashboard
+ * since Better Auth 1.7) or `additionalData` (a dashboard already open from
+ * before) on `POST /sign-in/social`. Anything else, other prompt values and
+ * extra keys, is dropped.
  */
 export function ssoAuthorizationUrlParams(body: unknown): Record<string, string> {
-  const additionalData = (body as { additionalData?: unknown } | null | undefined)?.additionalData;
-  const prompt = (additionalData as { prompt?: unknown } | null | undefined)?.prompt;
-  return prompt === 'none' ? { prompt: 'none' } : {};
+  const { additionalParams, additionalData } = (body ?? {}) as Record<
+    string,
+    { prompt?: unknown } | null | undefined
+  >;
+  return additionalParams?.prompt === 'none' || additionalData?.prompt === 'none' ? { prompt: 'none' } : {};
 }
+
+/**
+ * Reduce the body of a hub sign-in start to that whitelist, IN PLACE, before
+ * the library's endpoint reads it: since 1.7 `additionalParams` goes straight
+ * onto the authorize URL and the caller holds it. `scopes` reach the hub as
+ * they always did (added in front of ours; the hub judges them against the
+ * client's registration) and `loginHint`, which 1.6.22 did not read, does not.
+ */
+export function reduceHubStart(body: Record<string, unknown>): void {
+  const params = ssoAuthorizationUrlParams(body);
+  delete body.loginHint;
+  delete body.additionalData;
+  delete body.additionalParams;
+  if (Object.keys(params).length > 0) body.additionalParams = params;
+}
+
+/**
+ * The start of a dashboard loaded before the chassis moved to Better Auth 1.7
+ * (`POST /sign-in/oauth2 {providerId, …}`), as the body `/sign-in/social`
+ * reads: the same fields, nothing else carried over.
+ */
+export function socialStartFromLegacy(body: unknown): Record<string, unknown> {
+  const old = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  const out: Record<string, unknown> = { provider: old.providerId };
+  for (const key of [
+    'callbackURL',
+    'errorCallbackURL',
+    'newUserCallbackURL',
+    'disableRedirect',
+    'scopes',
+    'requestSignUp',
+    'additionalData'
+  ]) {
+    if (old[key] !== undefined) out[key] = old[key];
+  }
+  return out;
+}
+
+/** How long a sign-in start waits for the hub before it says the hub does not answer. */
+const HUB_ANSWER_TIMEOUT_MS = 5_000;
 
 export interface HubSsoOptions {
   db: Db;
@@ -292,8 +332,54 @@ export class HubSsoService {
   }
 
   /** Where a failed SSO login lands — the login page with a stable error code. */
-  loginErrorUrl(code: string): string {
-    return `${this.opts.publicBaseUrl.replace(/\/+$/, '')}/login?error=${encodeURIComponent(code)}`;
+  loginErrorUrl(code: string, description?: string): string {
+    const params = new URLSearchParams({ error: code });
+    if (description) params.set('error_description', description);
+    return `${this.opts.publicBaseUrl.replace(/\/+$/, '')}/login?${params}`;
+  }
+
+  /**
+   * Where a callback that carries no code to redeem lands, or null when it
+   * carries one: the hub's own error (`login_required` from a silent start,
+   * `access_denied`, …) goes to the login page as it is, whether or not the
+   * sign-in's state is still there. Since 1.7 the library parses the state
+   * first and would answer `state_not_found` or `state_mismatch` instead,
+   * which the silent start would not read as « no session at the hub ». A
+   * response naming another issuer (RFC 9207) is refused here too: the
+   * library compares it only for a provider it discovered itself.
+   */
+  callbackRefusal(query: unknown): string | null {
+    const q = (query ?? {}) as Record<string, unknown>;
+    const text = (key: string) => (typeof q[key] === 'string' && q[key] ? (q[key] as string) : undefined);
+    const error = text('error');
+    if (error) return this.loginErrorUrl(error, text('error_description'));
+    if (!text('code')) return this.loginErrorUrl('oAuth_code_missing');
+    const issuer = text('iss');
+    if (issuer && issuer !== this.opts.issuerUrl) return this.loginErrorUrl('issuer_mismatch');
+    return null;
+  }
+
+  /**
+   * A sign-in start asks the hub first, and refuses when it does not answer:
+   * the person stays on this tool's login page instead of being sent, by a
+   * silent start they did not ask for, to a page that does not load. 1.6.22
+   * did it by reading the discovery document at every start; with the
+   * endpoints given (see `providerConfig`) 1.7 asks nobody.
+   */
+  async assertHubAnswers(): Promise<void> {
+    const url = this.opts.issuerUrl.replace(/\/+$/, '') + '/.well-known/openid-configuration';
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(HUB_ANSWER_TIMEOUT_MS) });
+      await res.body?.cancel();
+      if (res.ok) return;
+      this.opts.logger.warn({ status: res.status }, 'hub SSO: the hub answered non-2xx, sign-in not started');
+    } catch (err) {
+      this.opts.logger.warn({ err }, 'hub SSO: the hub does not answer, sign-in not started');
+    }
+    throw new APIError('BAD_REQUEST', {
+      code: 'INVALID_OAUTH_CONFIGURATION',
+      message: 'The Antasphere account site does not answer. Try again in a moment.'
+    });
   }
 
   logLoginFailure(err: unknown, localUserId: string): void {
@@ -301,6 +387,11 @@ export class HubSsoService {
       { err, localUserId },
       'hub SSO login failed after callback — session revoked, redirecting with error'
     );
+  }
+
+  /** What this instance asks the hub at sign-in: the fixed list, then the extras its definition earned, deduplicated. */
+  scopes(): string[] {
+    return [...new Set<string>([...HUB_SSO_SCOPES, ...(this.opts.extraScopes ?? [])])];
   }
 
   /**
@@ -322,24 +413,27 @@ export class HubSsoService {
    *    emailVerified mapping — set from the hub's verified `email_verified`
    *    claim, never defaulted.
    */
-  /** What this instance asks the hub at sign-in: the fixed list, then the extras its definition earned, deduplicated. */
-  scopes(): string[] {
-    return [...new Set<string>([...HUB_SSO_SCOPES, ...(this.opts.extraScopes ?? [])])];
-  }
-
   providerConfig(): GenericOAuthConfig {
+    // The hub's two endpoints are GIVEN, never discovered: 1.7 reads a discovery document while the
+    // auth context is built, with no time limit, and boot waits on that context. A hub that is down,
+    // or that accepts and never answers, must not keep a tool from serving its sessions and keys.
+    // hub-grant.ts and hub-machine-token.ts derive the token endpoint the same way.
+    const oauth2 = this.opts.issuerUrl.replace(/\/+$/, '') + '/api/v1/auth/oauth2';
     return {
       providerId: HUB_SSO_PROVIDER_ID,
-      discoveryUrl: this.opts.issuerUrl.replace(/\/+$/, '') + '/.well-known/openid-configuration',
+      authorizationUrl: `${oauth2}/authorize`,
+      tokenUrl: `${oauth2}/token`,
       clientId: this.opts.clientId,
       clientSecret: this.opts.clientSecret,
+      // The secret travels in the FORM, the one transport a 1.6.22 hub and a 1.7.30 hub read the
+      // same for every secret: the first reads the Basic header raw, the second form-decodes it.
+      authentication: 'post',
       scopes: this.scopes(),
       pkce: true,
       ...(this.opts.tokenResource ? { tokenUrlParams: { resource: this.opts.tokenResource } } : {}),
-      // Per-call prompt=none passthrough for the silent auto-connect — the
-      // strict whitelist above; nothing else from the caller's
-      // additionalData ever reaches the hub authorize URL.
-      authorizationUrlParams: (ctx) => ssoAuthorizationUrlParams(ctx.body),
+      // POST /sign-out ends this tool's session and nothing else; the hub's is ended by
+      // POST /sso/logout (hub-logout.ts), which knows which hint to present.
+      disableProviderLogout: true,
       getUserInfo: (tokens) => this.getUserInfo(tokens)
     };
   }
@@ -520,7 +614,7 @@ export class HubSsoService {
    * runs the same fail-closed reconcile as a browser login — the reconcile
    * IS the projection, on the connect path too. User resolution mirrors
    * better-auth's own OAuth linking exactly (oauth2/link-account.mjs on the
-   * pinned 1.6.15):
+   * pinned 1.7.30):
    *
    *  1. account row (providerId='antasphere', accountId=sub) → that user;
    *  2. else a local user holding the asserted email → TRUSTED LINK (D9),
@@ -647,7 +741,7 @@ export class HubSsoService {
    * normal conflict they are the same row (the trusted link just inserted
    * it). They differ only in residue states where TWO rows pre-exist — a
    * crash between better-auth's link and this hook, or a second identity
-   * linked via the explicit /oauth2/link flow (which mints no session, so
+   * linked via the explicit /link-social flow (which mints no session, so
    * this guard never saw it). Deleting the current-sub row there would let
    * the ESTABLISHED identity's own login destroy itself (and two
    * concurrent conflicting logins destroy BOTH rows, stranding the user);

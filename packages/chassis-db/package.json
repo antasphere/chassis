@@ -25,6 +25,10 @@
       "types": "./dist/schema.d.ts",
       "default": "./dist/schema.js"
     },
+    "./auth-schema-kept-columns": {
+      "types": "./dist/auth-schema-kept-columns.d.ts",
+      "default": "./dist/auth-schema-kept-columns.js"
+    },
     "./migrate": {
       "types": "./dist/migrate.d.ts",
       "default": "./dist/migrate.js"

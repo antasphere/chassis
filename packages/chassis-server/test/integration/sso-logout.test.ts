@@ -105,12 +105,12 @@ describe('cloud: POST /sso/logout + the prompt=none authorize seam', () => {
 
   it('forwards ONLY the whitelisted prompt=none into the hub authorize URL (SL-1)', async () => {
     const init = (body: Record<string, unknown>) => ({
-      ...json({ providerId: 'antasphere', callbackURL: '/', ...body }),
+      ...json({ provider: 'antasphere', callbackURL: '/', ...body }),
       headers: { 'content-type': 'application/json', 'x-forwarded-for': sso.nextIp() }
     });
     // The silent-connect shape: prompt=none passes through.
     const silent = await app.app.request(
-      '/api/v1/auth/sign-in/oauth2',
+      '/api/v1/auth/sign-in/social',
       init({ additionalData: { prompt: 'none' } })
     );
     expect(silent.status).toBe(200);
@@ -118,7 +118,7 @@ describe('cloud: POST /sso/logout + the prompt=none authorize seam', () => {
     expect(silentUrl.searchParams.get('prompt')).toBe('none');
 
     // A plain interactive sign-in carries no prompt at all.
-    const plain = await app.app.request('/api/v1/auth/sign-in/oauth2', init({}));
+    const plain = await app.app.request('/api/v1/auth/sign-in/social', init({}));
     expect(plain.status).toBe(200);
     const plainUrl = new URL((await readJson(plain)).url);
     expect(plainUrl.searchParams.has('prompt')).toBe(false);
@@ -126,7 +126,7 @@ describe('cloud: POST /sso/logout + the prompt=none authorize seam', () => {
     // Anything else in additionalData is dropped — no prompt smuggling, no
     // extra params.
     const hostile = await app.app.request(
-      '/api/v1/auth/sign-in/oauth2',
+      '/api/v1/auth/sign-in/social',
       init({ additionalData: { prompt: 'consent', login_hint: 'x@y.z' } })
     );
     expect(hostile.status).toBe(200);

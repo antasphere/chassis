@@ -25,8 +25,8 @@ import type { Logger } from '../logger.js';
 /**
  * The hub SSO method name the cloud edition advertises in discovery — the
  * better-auth `genericOAuth` providerId registered by identity/hub-sso.ts
- * (its callback lands on /api/v1/auth/oauth2/callback/antasphere, the
- * redirect URI in the hub's TOOL_REGISTRY entry).
+ * (its callback lands on /api/v1/auth/callback/antasphere, a return address
+ * the hub registers for every tool).
  */
 export const HUB_SSO_METHOD = HUB_SSO_PROVIDER_ID;
 

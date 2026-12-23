@@ -81,7 +81,7 @@ export function demoPassPlugin(deps: DemoPassPluginDeps): BetterAuthPlugin {
           if (!user) throw new APIError('UNAUTHORIZED', INVALID_DEMO_PASS);
 
           // The library's own sign-in sequence (api/routes/sign-in.mjs,
-          // signInEmail on 1.6.22): createSession, then setSessionCookie, with
+          // signInEmail on 1.7.30): createSession, then setSessionCookie, with
           // `dontRememberMe` at its default (false: a remembered session).
           // Re-verify both signatures on any Better Auth bump.
           const session = await ctx.context.internalAdapter.createSession(user.id, false);

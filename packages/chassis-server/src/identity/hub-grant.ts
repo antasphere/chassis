@@ -25,7 +25,7 @@ import { HUB_SSO_PROVIDER_ID } from './hub-sso.js';
  * service encrypts/decrypts with the SAME primitive and the SAME key
  * (`(await auth.$context).secretConfig` — with our string-secret config that
  * is exactly the boot AUTH_SECRET), so the two writers are byte-compatible.
- * Legacy plaintext rows pass through decrypt untouched (the 1.6.15
+ * Legacy plaintext rows pass through decrypt untouched (the 1.7.30
  * `isLikelyEncrypted` rule, mirrored below).
  *
  * ── SECURITY-CRITICAL: refresh serialization ─────────────────────────────
@@ -205,7 +205,7 @@ interface RefreshLock {
 }
 
 /**
- * Mirror of Better Auth 1.6.15's `isLikelyEncrypted` (dist/oauth2/utils.mjs):
+ * Mirror of Better Auth 1.7.30's `isLikelyEncrypted` (dist/oauth2/utils.mjs):
  * its decrypt path passes LEGACY PLAINTEXT tokens through untouched, and so
  * must ours — enabling encryption must never brick pre-existing grants.
  * Exported for hub-logout.ts, whose id_token read mirrors the same

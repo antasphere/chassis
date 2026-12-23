@@ -16,17 +16,17 @@ import { isLikelyEncrypted } from './hub-grant.js';
  *
  * Everything here FAILS SOFT to `null` ("no hub leg — local signout only"):
  * a logout must never be blocked by a missing id_token, a hub outage, or a
- * malformed discovery document. Pinned 1.6.15 plugin facts this leans on
+ * malformed discovery document. Pinned 1.7.30 plugin facts this leans on
  * (re-verify on ANY Better Auth / oauth-provider bump):
  *
  *  - the id_token is stored PLAINTEXT on the `account` row —
  *    `encryptOAuthTokens` wraps only access/refresh tokens (setTokenUtil,
  *    dist/oauth2/utils.mjs; idToken is written raw in
- *    generic-oauth/routes.mjs + oauth2/link-account.mjs). The read below is
+ *    oauth2/link-account.mjs). The read below is
  *    still encrypted-TOLERANT (the hub-grant isLikelyEncrypted mirror) so a
  *    future bump that starts encrypting it cannot break logout;
- *  - the end-session endpoint HARD-FAILS on an id_token_hint without a
- *    `sid` claim ("id token missing session") — pre-flip id_tokens (minted
+ *  - the end-session endpoint acts on no id_token_hint without a `sid`
+ *    claim (a refusal, or since 1.7 its own confirmation page) — pre-flip id_tokens (minted
  *    before the hub client's enableEndSession flip) carry none, so a
  *    sid-less token degrades HERE to null instead of bouncing the user
  *    through a hub error;

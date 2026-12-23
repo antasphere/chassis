@@ -27,7 +27,7 @@ import {
  *  - sign-up stays closed and discovery reports auth.twoFactor.
  *
  * TOTP codes are computed in-test from the enrolled secret (RFC 6238,
- * HMAC-SHA1, 6 digits, 30 s period — the plugin's 1.6.15 defaults; verify
+ * HMAC-SHA1, 6 digits, 30 s period — the plugin's 1.7.30 defaults; verify
  * allows a ±1-period window so mid-test timing is safe).
  */
 
