@@ -164,6 +164,20 @@ describe('what 1.6.22 wrote is read by 1.7.30', () => {
     expect(after.rows).toEqual([{ resources: null }]);
   });
 
+  it('a boot that waits for its migrations rewrites no row, and stays up to say so', async () => {
+    const waiting = await createTestApp(await createDatabase(container, 'ba_upgrade_pending'), {
+      AUTO_MIGRATE: 'false'
+    });
+    try {
+      expect((await waiting.app.request('/healthz')).status).toBe(200);
+      const ready = await waiting.app.request('/readyz');
+      expect(ready.status).toBe(503);
+      expect(await ready.text()).toContain('migrations pending');
+    } finally {
+      await waiting.stop();
+    }
+  });
+
   it('a client marked public and naming no method is public', async () => {
     const clientId = 'client-without-a-method';
     const { code, verifier } = await codeFor(clientId, old.sessionCookie);
