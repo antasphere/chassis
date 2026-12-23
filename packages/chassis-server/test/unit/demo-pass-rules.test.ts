@@ -169,7 +169,7 @@ describe('isSafeDemoPath: one leading slash, no fragment, no control character',
 
 describe('demoSessionAuthRefusal: what a pass’s session may not do at the sign-in library', () => {
   it('refuses every listed path', () => {
-    expect(DEMO_SESSION_REFUSED_AUTH_PATHS.length).toBe(27);
+    expect(DEMO_SESSION_REFUSED_AUTH_PATHS.length).toBe(28);
     for (const path of DEMO_SESSION_REFUSED_AUTH_PATHS) {
       expect(demoSessionAuthRefusal(path), path).toBe(true);
     }
